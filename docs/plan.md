@@ -57,15 +57,15 @@ A storage key is never in the index, the staging area or a log line.
 
 Storages use `CDB3`. The first two are for offline files and old values, and stay readable.
 
-**Block.** One `CDB3` stream of at most 63 games, all in one study. All its games carry `[Event "Chess-DB <block ID>"]`, an ID that says nothing about the content. It groups the games again and lets the app delete exactly what it uploaded. Inside the box, the first byte says what the block is:
+**Block.** One `CDB3` stream of at most 63 games, all in one study. All its games carry `[Event "Chess-DB <block ID>"]`, an ID made of a fingerprint of the storage and random or hashed digits. It says nothing about the content. It groups the games again and lets the app delete exactly what it uploaded. Inside the box, the first byte says what the block is:
 
-- log block: `1`, 4 random bytes naming the commit, part number, number of parts, data
+- log block: `1`, 4 random bytes naming the commit, its sequence number, part number, number of parts, data
 - file block: `2`, data
 
 **Commit.** The data of its log blocks, joined and expanded: kind, sequence number, time, 8 bytes of the previous commit's SHA-256, then the change:
 
 - `c` storage created: its name
-- `s` SQL: 8 bytes of the new database image's SHA-256, the commit it restores or 0, then each changed 1 KiB page as an XOR with the page before
+- `s` SQL: 8 bytes of the new database image's SHA-256, the commit it restores or 0, the first characters of the SQL text, then each changed 1 KiB page as an XOR with the page before
 - `f` file stored: name, type, size, SHA-256, file ID, and the study of each part. Block IDs come from the file ID, so they are not repeated
 - `d` file deleted: name
 
@@ -88,10 +88,33 @@ What recovery reads is the same log that step 4 checked, so a write that was rep
 
 ## Limits
 
-- Lichess allows [1,000 imported games and 30 new studies a day](https://github.com/lichess-org/lila/blob/master/modules/web/src/main/Limiters.scala) per account, and 64 chapters per study. Its [API rules](https://lichess.org/api) ask for one request at a time and a full minute of pause after a 429 reply. The whole server follows that, for all users together.
-- The app adds up its own uploads of the last 24 hours and calls that an estimate. It cannot see Lichess's counter or what else an account does. In local mode the sum covers all accounts, so switching does not reset it.
-- One SQL commit or directly uploaded file: 64 KiB after compression, about 700 games. One file: 4 MiB; what does not fit directly goes through stage 8.
-- Database: 4 MiB. One SQL request: 5 seconds, 1,000 rows, 1 MiB of results.
+Lichess is a free service run on donations. This project must stay a light, polite guest there.
+
+What Lichess allows, per account: [1,000 imported games and 30 new studies a day](https://github.com/lichess-org/lila/blob/master/modules/web/src/main/Limiters.scala), and 64 chapters per study. Its [API rules](https://lichess.org/api) ask for one request at a time and a full minute of pause after a 429 reply. The whole server follows that, for all users together.
+
+What this project allows. The server enforces all of it, for the dashboard and the API alike. Those marked * can be changed by the operator, in the environment.
+
+| Limit | Default |
+| --- | --- |
+| One file, original size | 1 MiB (1,048,576 bytes) |
+| Everything in one account * | 5 MiB (5,242,880 bytes) |
+| Games per user in 24 hours * | 500 |
+| Part of that a big file may use | 400, can be lowered by the user |
+| Games in 24 hours, whole server * | 2,000 |
+| Storages per account * | 5 |
+| Open storages per account | 3 |
+| Big files in progress per account | 1 |
+| API requests per account and minute * | 60 |
+| One database | 2 MiB |
+| One SQL commit, compressed | 32 KiB |
+| One SQL request | 5 seconds, 1,000 rows, 1 MiB of results |
+
+- A file is refused while it is being read, before anything is staged or sent, whatever its `Content-Length` says.
+- The account total counts original file sizes, files still waiting, the databases, and the SQL history kept for time travel. Space is reserved when an upload starts, and freed on failure, cancel or delete. Reading, exporting and deleting always work, also when the account is full.
+- Daily limits count games sent, and deleting never gives them back. They are an estimate: the app cannot see what else the Lichess account does.
+- When a daily limit is reached, big files wait and other writes are refused, with the time when there is room again.
+- The operator can pause all Lichess traffic with one command, and suspend a user. A suspended user can still read and export, but not write.
+- Everyone sees a fair-use notice at the first sign-in and must accept it before writing.
 - Opening a storage reads its whole log, so it gets slower as history grows. There are no snapshots yet; see Ideas.
 
 ## Stages
@@ -149,20 +172,20 @@ Acceptance: every main flow in a browser at desktop and phone width with a clean
 - Sign-in with Lichess, no passwords. Sessions in `Secure`, `HttpOnly`, `SameSite` cookies that expire, stored as hashes. Requests that change something must come from the app's own origin.
 - Every storage, file, job, key and number is looked up together with the signed-in account.
 - Lichess tokens are encrypted at rest with the server secret. Storage keys stay in memory. Neither is ever logged.
-- Quotas per user for storages, open storages, waiting files, SQL time and memory, request size and API rate.
+- The limits above, the fair-use notice, suspending a user, and the pause switch.
 - Users can delete their account and data, and read a short notice of what the server keeps.
 - Health check, clean shutdown, backup and restore of the index, and a guide for one recommended free host. Nothing is deployed from this repository.
 
-Acceptance: user A reaches nothing of user B by any route, sessions and forged requests, the allowlist, quotas, startup refusal, then a security review.
+Acceptance: user A reaches nothing of user B by any route, sessions and forged requests, the allowlist, every limit exactly at and one over it, delete and upload again, suspension, the pause switch, startup refusal, then a security review.
 
 ### 8. Big files
 
-- The user sends the file once. The server compresses, encrypts and cuts it into blocks once, and stages the encrypted blocks: in an S3-compatible bucket when hosted, in the data folder when local. Then a worker sends a pack every day within a budget, by default half of the estimated limit, so that normal writes still work.
+- The user sends the file once. The server compresses, encrypts and cuts it into blocks once, and stages the encrypted blocks: in an S3-compatible bucket when hosted, in the data folder when local. Then a worker sends a pack every day within its share of the daily games, so that normal writes still work.
 - Nothing needs the key or the user while sending, so it continues after a restart, with the storage locked. The last step, adding the file to the log, waits until the storage is open.
 - Each block is marked before it is sent and read back after. After a crash, the worker looks on Lichess for the marked block before sending again, so none is missing or doubled.
 - Until it is finished, the file downloads from staging and is marked as not fully on Lichess, and recovery elsewhere cannot restore it. The staged copy is deleted only after all blocks were read back again and the whole file's checksum matches.
 - Users share the one connection to Lichess in turns, one block each. Pause, resume, cancel. Repeated refusals by Lichess pause the queue with a message.
-- Limits: 4 MiB per file, 16 MiB waiting per user, and enough free disk space in local mode.
+- Files up to 16 KiB after compression are sent directly. Larger ones, up to the 1 MiB limit, take this way. The app shows the games and days first and asks for confirmation.
 
 Acceptance, with a controlled clock and a fake S3 server: several days, the budget, restart partway, crash between upload and record, 429, cancel, a corrupted staged block, staging failures, a locked storage, fair turns, and the final check.
 
@@ -195,6 +218,9 @@ Open sign-up, billing, several Lichess accounts for one user, any way around Lic
 | 2026-12-31 | Keep the full log, no snapshots | Needed for time travel, and a snapshot costs games |
 | 2026-12-31 | No local value storage; old values are read only | Storages replace them |
 | 2026-12-31 | A hosted mode for a few invited users (reverses "local toy for one person, no hosting") | Big files take days, so the sender must run all day |
+| 2026-12-31 | Files up to 1 MiB (reverses 4 MiB) | A larger file would take months and put needless load on Lichess |
+| 2026-12-31 | 5 MiB per account (reverses 10 MiB) | Little room for abuse |
+| 2026-12-31 | Limits per user and for the whole server, a fair-use notice, suspension, a pause switch | This shows an idea and must not harm Lichess |
 | 2026-12-31 | Big files wait in an S3 bucket when hosted (reverses the data folder for that mode) | The user sends the file once and leaves |
 
 ## Ideas, not scheduled
