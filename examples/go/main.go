@@ -17,7 +17,7 @@ func main() {
 	if token == "" {
 		log.Fatal("set CHESSDB_TOKEN to a project token")
 	}
-	db := chessdb.New(cmp.Or(os.Getenv("CHESSDB_URL"), "http://127.0.0.1:8497"), token)
+	db := chessdb.New(cmp.Or(os.Getenv("CHESSDB_URL"), "http://127.0.0.1:8347"), token)
 	ctx := context.Background()
 
 	want := []byte(`{"name":"Ada","client":"go"}`)
