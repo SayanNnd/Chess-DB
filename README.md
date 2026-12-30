@@ -1,112 +1,162 @@
 # Chess-DB
 
-A self-hosted key-value store that saves every value as legal chess games. You send bytes over HTTP, and the server stores the games in private studies on your own Lichess account, or as PGN files on your disk. Replaying the moves gives back the exact bytes.
+SQL databases and file storage, kept as legal chess games on Lichess.
 
-It is a toy experiment for one person on their own computer, not a serious database. **Values are not encrypted**: anyone with the moves can recover the value. Store only non-sensitive data and keep your original files.
+You make a storage, and get a SQL database, a place for files, and an API key for your programs. Chess-DB compresses and encrypts everything, turns the bytes into chess moves, and saves the games in private studies on your own Lichess account. Replaying the moves gives back the exact bytes.
 
-## Status
+![A game in the dashboard, with the bits that each move carries](docs/images/games.png)
 
-Working: the encoder and decoder, a command line tool, the HTTP server, the web UI, and Go, JavaScript and Python clients. The automated tests use a fake Lichess server, never the real site.
+It is a toy experiment, not a serious database. Keep your original files, and please keep it small: Lichess is free and runs on donations.
 
-## How the encoding works
+## Start
 
-1. The value gets a 16-byte header: `CDB1`, its length, and a CRC32 checksum.
-2. Before each half-move, all N legal moves are sorted by their UCI text, such as `b1c3`.
-3. The next k bits of the value pick one of the first 2^k moves, where 2^k is the largest power of two that fits in N.
-4. When a game ends, or reaches 200 half-moves, a new game starts with the next bit.
-
-The opening position has 20 legal moves, so the first move carries 4 bits: `0011` is move 3, `b1c3`. Decoding replays the games and reads each move's place in the sorted list. Damaged, missing, reordered or extra games are rejected.
-
-The full design is in [docs/plan.md](docs/plan.md).
-
-## Quick start
-
-Needs Go 1.27.5 or later.
+Needs [Go](https://go.dev/dl/) 1.27.5 or later, and a Lichess account.
 
 ```text
 git clone https://github.com/SayanNnd/Chess-DB
 cd Chess-DB
-go run ./cmd/chessdb serve
+go build ./cmd/chessdb
 ```
 
-Open <http://127.0.0.1:8347> in a browser. There is no login. You can store, open, replace and delete values, and replay each game to see which bits every move carries.
+On Windows, double-click `chessdb.exe`. Your browser opens the dashboard. Elsewhere, or to choose the folder and port:
 
-Data goes to `./data`; choose another place with `-data DIR`. If another app's page appears at that address, your browser cached it for that port; start the server with a different one, such as `-addr 127.0.0.1:8348`.
+```text
+./chessdb serve -data ./data -addr 127.0.0.1:8347
+```
 
-`chessdb` below means `go run ./cmd/chessdb`, or the binary from `go build ./cmd/chessdb`.
+Then:
 
-Because there is no login, the server accepts only connections from this computer and refuses requests that other websites make through your browser. Any program or person using this computer can still read and change your values.
+1. Press **Connect Lichess** and allow access to studies. Chess-DB asks for nothing else.
+2. Press **New storage** and save the key it shows. **It is shown once, and nobody can recover it.**
+3. Use the SQL editor, upload files, or look at the games.
 
-A data directory from an earlier version, with projects and tokens, is upgraded the first time it is opened. Stop the old server first. The earlier index is saved next to the new one as `index-before-upgrade-*.db`. If two projects used the same key, the first keeps it and the other becomes `project:key`.
+Closing the window stops the server. After a restart every storage is locked, and its key opens it again.
 
-`chessdb backup NEW_DIR` copies the index and the games. It leaves out the Lichess login and does not download values stored there. To restore, pass that directory to `-data`. Games alone cannot recover keys.
+This mode is for you alone: it accepts connections only from your own computer and has no sign-in, so any program you run can reach storages that are open.
 
-## Lichess storage
+## What it does
 
-In the web UI, choose **Connect Lichess**, open the link, and approve access on Lichess. New values then go to your account; without a connection they stay on disk. Each write can also choose: **Store in** in the UI, or `?store=lichess` and `?store=local` in the API.
+- **SQL**: any SQLite statement, with parameters, tables and schema in the dashboard, and export as a normal SQLite file. One request is one transaction.
+- **Files** up to 1 MiB, in folders.
+- **Games**: step through every game and see which bits each move carries.
+- **History**: look at the database as it was after any change, and restore it. Nothing is erased.
+- **Recovery**: the Lichess account and the storage key are enough to get everything back on another computer.
+- **Usage**: games sent today, space, and what your programs use.
 
-- A value becomes the chapters of one private study named "Chess-DB data". The local index remembers which study and chapters belong to each key, so keep the data directory.
-- Reading downloads the study, replays the games, and checks the result. A replacement is uploaded and read back before the old value is removed, so a failed write keeps the old value.
-- The app asks only for the `study:read` and `study:write` permissions, and never for your password. The access token stays on the server: encrypted for your Windows account, or in an owner-only file on other systems. **Disconnect Lichess** revokes it.
-- It touches only studies it created, and in them only its own chapters. Lichess has no API to delete a study, so deleting a value leaves an empty study, which the next write reuses. You can delete it on Lichess.
-- Limits: 4 KiB per value (about 44 games; very repetitive data may need more than the 60 games allowed and is refused). [Lichess allows](https://github.com/lichess-org/lila/blob/master/modules/web/src/main/Limiters.scala) about 30 new studies and 1,000 imported chapters per day. Requests go one at a time, and after a rate limit reply the app waits a full minute.
+![The SQL editor after a write that took 4 games](docs/images/sql.png)
 
-Lichess has not approved this use. The copy of its terms we could read, [published on Steam in 2023](https://store.steampowered.com//eula/2373460_eula_0), neither allows nor forbids storing data in studies, and lets Lichess limit or close accounts. Keep it small, and expect that it may stop working.
+## Use it from a program
+
+Make an API key on the storage's API page. It reaches that storage only, while it is open. The [clients](sdk) for Go, JavaScript and Python are one file each.
+
+```js
+import { Client } from './sdk/js/chessdb.mjs';
+
+const db = new Client('http://127.0.0.1:8347', process.env.CHESSDB_API_KEY);
+await db.sql('INSERT INTO notes (text) VALUES (?)', ['Hello']);
+await db.put('notes/hello.txt', 'Hello', 'text/plain');
+```
+
+```python
+from chessdb import Client  # sdk/python/chessdb.py
+
+db = Client("http://127.0.0.1:8347", api_key)
+rows = db.sql("SELECT * FROM notes WHERE id = ?", [1])["results"][0]["rows"]
+```
+
+```bash
+curl http://127.0.0.1:8347/api/v1/sql -H "Authorization: Bearer $CHESSDB_API_KEY" \
+  -d '{"sql": "SELECT * FROM notes WHERE id = ?", "params": [1]}'
+```
+
+| Request | What it does |
+| --- | --- |
+| `POST /api/v1/sql` | Runs `{"sql", "params"}`, or several `{"statements": [{"sql", "params"}]}` as one change. `"at": 3` reads the database as it was after commit 3. Returns `{"results": [{"columns", "rows", "changes"}], "commit", "games"}`. |
+| `GET /api/v1/tables` | Tables, views and indexes |
+| `GET /api/v1/export` | The database as a SQLite file |
+| `GET /api/v1/files?prefix=` | Lists files |
+| `PUT /api/v1/files/{name}` | Stores the body. `?dry=1` only tells the games and days it would take, `?queue=1` accepts a big file. |
+| `GET`, `DELETE /api/v1/files/{name}` | Reads or deletes a file |
+
+Bytes in SQL are `{"base64": "..."}`. Errors are `{"error": "message"}`, with `retryAt` when waiting helps: `401` wrong API key, `413` too big, `423` the storage is locked, `429` a limit is reached, `502` a problem with Lichess, `503` Lichess asked for a pause. A write that fails changes nothing.
+
+Examples to run: `go run ./examples/go` and `node examples/js/main.mjs`, with `CHESSDB_API_KEY` set.
+
+## How bytes become moves
+
+Before every move, all legal moves are sorted by name. If there are 20, the next 4 bits of the data pick one of the first 16. So `0011` as the first move is number 3, `b1c3`. Reading the game back gives the position of each move in the list, and so the bits. One game carries about 97 bytes.
+
+![The welcome page plays a game that says "Hello from Chess-DB"](docs/images/welcome.png)
+
+A change to a storage becomes a commit: the changed database pages or the file's details, compressed, encrypted with AES-256-GCM, and cut into blocks of at most 63 games. Every commit names the one before. A write counts as done only after its games were read back from Lichess and compared.
+
+The exact format is in [docs/plan.md](docs/plan.md).
+
+## Big files, slowly
+
+A file of 1 MiB takes about 11,000 games, and Lichess accepts 1,000 a day. Chess-DB sends such a file over weeks, and that is the interesting part:
+
+- The file is compressed, encrypted and cut into blocks once. The encrypted blocks wait on disk or in an S3 bucket.
+- A worker sends a pack every day, within a budget that leaves room for normal use. All users take turns.
+- It needs neither the key nor the user. A restart continues where it stopped. After a crash it looks on Lichess for the last block before sending it again, so none is missing or doubled.
+- At the end it reads every block a second time and compares checksums, and only then adds the file.
+
+| Random bytes, which do not compress | Games | Days | Requests |
+| --- | --- | --- | --- |
+| 10 KB | 105 | at once | 8 |
+| 100 KB | 1,040 | 3 | 78 |
+| 1 MiB | 10,850 | 28 | 782 |
+
+Text compresses well: this project's 7.6 KB earlier README took 36 games instead of 77.
+
+This shows an idea and is not for moving files around. Please do not use it for more than that.
+
+## Limits
+
+Per account, unless noted: 1 MiB per file, 5 MiB in total, 500 games in 24 hours of which a big file may use 400, 5 storages of which 3 open, one big file at a time, 2 MiB per database, 60 API requests a minute. A whole server sends at most 2,000 games in 24 hours, and one request at a time. After a "too many requests" reply it is silent for a minute.
+
+Deleting a file frees its space. Deleting rows does not, because the history is kept.
+
+Using several accounts to get around the limits is not tolerated. Lichess has not approved this project, and may limit or close accounts. Use it with that in mind.
+
+## What the encryption protects
+
+- **Lichess**, and anyone who sees your studies, can tell that Chess-DB made them, how many games there are and when they came. They cannot read names or contents, or change something unnoticed.
+- **The index on disk** holds the names and sizes of storages, but no storage key, file name or SQL text. API keys are kept as hashes. The Lichess token is protected by your Windows account; on other systems in local mode, only by file permissions.
+- **Not protected**: an open storage on a computer that someone else controls. If you use a server that another person runs, that person could read your storages while they are open.
 
 ## Command line
 
 ```text
-chessdb encode sample.bin games.pgn
+chessdb encode sample.bin games.pgn     turn a file into games, without Lichess or encryption
 chessdb decode games.pgn recovered.bin
-chessdb check games.pgn
+chessdb check games.pgn                 check any PGN file
+chessdb backup NEW_DIR                  copy the index, without the Lichess login
 ```
 
-`encode` and `decode` never overwrite an existing file, and `decode` writes only after the checksum passes. `check` reads a PGN from any source, confirms that it parses, and says whether it holds a Chess-DB value. It stores nothing.
+Use a storage on one server at a time.
 
-## HTTP API
+## Coming from an earlier version
 
-No login is needed. Requests must use `localhost`, `127.0.0.1` or `[::1]` as the host, and browsers may call the API only from its own page. Keys match `[A-Za-z0-9._:-]{1,128}`, except `.` and `..`. Values are at most 64 KiB on disk and 4 KiB on Lichess.
+Stop the old server, build again and start it with the same folder. The index is upgraded, and the old one is kept next to it as `index-before-upgrade-*.db`. Connect Lichess again if asked. Values you stored on Lichess are under **Old values**, to read and download. Values that were stored as local PGN files are no longer shown; the files stay in `data/games`, and `chessdb decode` reads them.
 
-| Request | Result |
-| --- | --- |
-| `PUT /v1/keys/{key}` | Stores the raw body and its `Content-Type`. `201` when created, `204` when replaced. `?store=lichess` or `?store=local` picks the place; the default is Lichess when connected. |
-| `GET /v1/keys/{key}` | Returns the bytes and content type. `404` if unknown. |
-| `DELETE /v1/keys/{key}` | `204`, also if unknown. Local PGN files stay on disk; Lichess chapters are deleted. |
-| `GET /v1/keys` | `{"keys":[{"key","contentType","size","games","store","url"}]}`; `url` is the Lichess study |
-| `GET /v1/keys/{key}/games/{n}` | Game `n`, from 1: `{"key","game","games","bitOffset","result","pgn","moves":[{"uci","san","legal","bits"}]}` |
-| `GET /v1/lichess` | `{"connected","user","maxBytes"}` |
-| `POST /v1/lichess` | Starts a login: `{"url"}`. Open it in the same browser. |
-| `DELETE /v1/lichess` | Revokes the Lichess token and forgets it. |
+## Hosting
 
-Errors are `{"error":"message"}`: `400` malformed key, `403` another host name or website, `409` Lichess account not connected, `413` value too large, `500` a stored game is missing or corrupt, `502` Lichess failed or refused, `503` Lichess rate limit. Partial data is never returned.
+[docs/hosting.md](docs/hosting.md) explains how to run it for a few invited people, with sign-in through Lichess. Ask Lichess first; a draft is there.
 
-## Clients
-
-Clients without chess dependencies are in [sdk](sdk) (Go, JavaScript, Python). Examples that store JSON under `user:123`:
-
-```text
-go run ./examples/go
-node examples/js/main.mjs
-```
-
-## Tests
+## Development
 
 ```text
 go vet ./...
 go test ./...
-go test ./codec -run xx -fuzz FuzzRoundTrip -fuzztime 30s
+go test -race ./internal/...            needs a C compiler
+go test ./internal/server -bench . -run xx
 ```
 
-They cover round trips, damaged PGN files, restarts, interrupted and concurrent writes, requests from other websites, upgrades, backups, and Lichess storage against a fake Lichess server (login, partial imports, failed replacements, rate limits, revoked access, altered games). The web UI and the clients have no automated tests in this repository.
-
-## Limits
-
-- Speed is bound by legal move generation. A 64 KiB value took about 13 seconds to write and 4 to read on one laptop; small values take milliseconds.
-- Replaced and deleted local values leave their PGN files in `data/games`, so the directory only grows.
-- There is no create-only write. The last write wins.
+The tests use a fake Lichess and never the real site. [AGENTS.md](AGENTS.md) describes the layout and rules, and [docs/plan.md](docs/plan.md) is the plan.
 
 ## Why not Chess.com
 
-Its [public API](https://www.chess.com/news/view/published-data-api) is read-only, and its [rules](https://www.chess.com/legal/fair-play) require every move to be your own. This project does not write there.
+Its [public API](https://www.chess.com/news/view/published-data-api) is read-only, and its [rules](https://www.chess.com/legal/fair-play) require every move to be your own.
 
 Not affiliated with Lichess or Chess.com.

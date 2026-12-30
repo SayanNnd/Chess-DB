@@ -15,15 +15,16 @@ One Go binary with two modes:
 
 | Stage | What | Status |
 | --- | --- | --- |
-| 1 | Codec: moves carry bytes, compression, encryption | in progress |
-| 2 | Storages: create, open, lock, delete, recover | next |
-| 3 | SQL database per storage | next |
-| 4 | Files per storage | next |
-| 5 | API keys, HTTP API, clients | next |
-| 6 | Dashboard | next |
-| 7 | Hosted mode | next |
-| 8 | Big files: staged, then sent over several days | next |
-| 9 | Time travel for the database | next |
+| 1 | Codec: moves carry bytes, compression, encryption | done |
+| 2 | Storages: create, open, lock, delete, recover | done |
+| 3 | SQL database per storage | done |
+| 4 | Files per storage | done |
+| 5 | API keys, HTTP API, clients | done |
+| 6 | Dashboard | done |
+| 7 | Hosted mode | done, not deployed: see [hosting.md](hosting.md) |
+| 8 | Big files: staged, then sent over several days | done |
+| 9 | Time travel for the database | done |
+| - | Gate before hosting: whole-repo review, simplification, speed | done |
 | 10 | NoSQL documents | later |
 
 ## Architecture
@@ -105,6 +106,8 @@ What this project allows. The server enforces all of it, for the dashboard and t
 | Open storages per account | 3 |
 | Big files in progress per account | 1 |
 | API requests per account and minute * | 60 |
+| Reads from Lichess per account and minute * | 60 |
+| Sign-ins per minute, whole server | 10 |
 | One database | 2 MiB |
 | One SQL commit, compressed | 32 KiB |
 | One SQL request | 5 seconds, 1,000 rows, 1 MiB of results |
@@ -116,6 +119,37 @@ What this project allows. The server enforces all of it, for the dashboard and t
 - The operator can pause all Lichess traffic with one command, and suspend a user. A suspended user can still read and export, but not write.
 - Everyone sees a fair-use notice at the first sign-in and must accept it before writing.
 - Opening a storage reads its whole log, so it gets slower as history grows. There are no snapshots yet; see Ideas.
+
+## What building it taught
+
+Things that are true now and easy to miss.
+
+- Everything was tested against a fake Lichess that follows its published source code. The new format has not been used on the real site yet.
+- Use a storage on one server at a time. Two servers would both add the next commit, and only one of them can count.
+- On a server that sees a storage for the first time, incomplete commits at the end of the log are ignored with a warning. The index of the server that wrote them knows better: there, a missing confirmed commit stops the opening.
+- After recovery, how full the old file studies are is not known, so new files go to new studies.
+- Deleting rows does not free space, because the log keeps them. Deleting the storage does.
+- How many games the same bytes take changes by a few percent each time, because encryption makes them look different.
+- Reads run on the last visible image without waiting for writers. A write that found the database changed meanwhile runs again.
+- Memory for SQL is limited to 128 MB for the whole process.
+- Counts of API requests are saved once a minute, so a crash can lose the last ones.
+- Deleting an account keeps its counts of games, so that coming back does not reset the limits. They go after 30 days.
+- Block headers, the format and the sample game on the welcome page are guarded by fixed files in `codec/testdata` and `internal/server/web/sample.json`.
+
+Speed on a Ryzen 7 260 laptop. The network and Lichess itself come on top, and take far longer.
+
+| What | Before | After |
+| --- | --- | --- |
+| Encode 64 KiB of random bytes | 3.7 to 4.6 s | 0.06 s |
+| Decode 64 KiB | 5.5 s | 0.08 s |
+| Plan a 1 MiB upload: compress, encrypt, encode | 1.06 s | 0.20 s |
+| Read 1 MiB back and check it | 1.84 s | 0.98 s |
+| Open a storage with 5,000 rows and 100 commits | 107 ms | 65 ms |
+| Small SQL query through the API | 1.31 ms | 0.41 ms |
+| Read a 4 KB file through the API | 1.15 ms | 0.25 ms |
+| Small SQL write | 10.1 ms | 8.6 ms |
+
+The first two compare with the chess library used before. The others compare with the first complete version: it saved a counter to disk on every API request, asked Windows to unlock the token each time, and used one processor.
 
 ## Stages
 
@@ -196,6 +230,16 @@ Acceptance, with a controlled clock and a fake S3 server: several days, the budg
 
 Acceptance: any earlier commit equals the image at that time; writes to it are refused; restore, then restore back.
 
+### Gate before hosting
+
+Nothing is called ready to host until this passes.
+
+- The whole repository is reviewed for bugs, inconsistent names and API shapes, duplicate and dead code, unneeded dependencies, and documentation that does not match. Behaviour, format and API change only with a reason written here. Validation, security checks and protection against data loss stay.
+- Benchmarks for encoding, decoding, compression, encryption, SQL commit and replay, opening a storage and the main API routes, measured before and after. Games already stored must decode to the same bytes; fixed sample games guard that.
+- Memory, index queries, simultaneous users with the race detector, and a page that stays responsive with large tables.
+
+Legal move generation is the known slow part, and gets its own small generator early, checked against the chess library and known perft counts.
+
 ### 10. NoSQL (later)
 
 JSON documents in collections, as a layer over the SQL database, so that the log format stays the same.
@@ -221,6 +265,7 @@ Open sign-up, billing, several Lichess accounts for one user, any way around Lic
 | 2026-12-31 | Files up to 1 MiB (reverses 4 MiB) | A larger file would take months and put needless load on Lichess |
 | 2026-12-31 | 5 MiB per account (reverses 10 MiB) | Little room for abuse |
 | 2026-12-31 | Limits per user and for the whole server, a fair-use notice, suspension, a pause switch | This shows an idea and must not harm Lichess |
+| 2026-12-31 | Our own move generator and PGN reader; the chess library only checks them in tests | Generating legal moves took nearly all the time |
 | 2026-12-31 | Big files wait in an S3 bucket when hosted (reverses the data folder for that mode) | The user sends the file once and leaves |
 
 ## Ideas, not scheduled
