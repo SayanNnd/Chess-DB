@@ -1,94 +1,204 @@
 # Chess-DB plan
 
-A toy for one person: a small server on your own computer that stores text and files as encrypted chess games in private studies on your own Lichess account. A local index remembers which games belong to what. Replaying the moves gives back the exact bytes.
+The single source for what this project is, how it stores data, what is done and what comes next. Anyone picking up the work, person or agent, starts here. New requests are written down here before the code.
 
-## Scope
+## Goal
 
-- **Lichess is the only storage.** There are no local game files and no local cache. Without a connected account, the app shows Connect Lichess first and writes fail with a clear message.
-- **Values**: short text or data under a key.
-- **Files**: named buckets that hold files, like a small S3. Not the S3 protocol.
-- **Compression** before encoding, because games are the scarce resource.
-- **One encryption key per Lichess account**, made automatically.
-- **No login or token**: the server listens on this computer only.
-- **A database console** in the browser, with the chess games shown beside the data.
+A small experiment that offers storages, each with a SQL database and a file bucket, and keeps everything as encrypted chess games in private studies on each user's own Lichess account. The Lichess account and the storage key are enough to get everything back anywhere.
 
-Out of scope: passwords, hosting, using several accounts at once, S3 signatures, public links, versions, permissions, automated play, and any way around Lichess limits.
+One Go binary with two modes:
 
-## 1. Codec
+- **Local**: on your own computer, reachable from this computer only, no sign-in. The default, and for development.
+- **Hosted**: a public HTTPS server that runs all day for a few invited users, who sign in with Lichess.
 
-Start each game from the standard position. Before every half-move, sort all N legal moves by lowercase UCI text. With the largest k such that 2^k <= N, read k bits, most significant first, and play the move at that index. Decoding recovers the index and emits exactly k bits. A game that ends, or reaches 200 half-moves, is followed by a new one. Zeros pad the last move only.
+## Status
 
-The stream starts with a 16-byte header.
+| Stage | What | Status |
+| --- | --- | --- |
+| 1 | Codec: moves carry bytes, compression, encryption | in progress |
+| 2 | Storages: create, open, lock, delete, recover | next |
+| 3 | SQL database per storage | next |
+| 4 | Files per storage | next |
+| 5 | API keys, HTTP API, clients | next |
+| 6 | Dashboard | next |
+| 7 | Hosted mode | next |
+| 8 | Big files: staged, then sent over several days | next |
+| 9 | Time travel for the database | next |
+| 10 | NoSQL documents | later |
 
-| Field | Size | Purpose |
-| --- | ---: | --- |
-| Format | 4 bytes | `CDB1` plain, `CDB2` compressed, `CDB3` encrypted |
-| Stored length | 8 bytes | Big-endian count of the bytes that follow the header |
-| CRC32 | 4 bytes | Of the original bytes, or of the encrypted bytes for `CDB3` |
+## Architecture
 
-Compression is DEFLATE, used only when the result is smaller. `CDB3` holds a 12-byte nonce, then an AES-256-GCM box around one byte that says whether the content is compressed, and the content. That adds 29 bytes. Compression comes first, because encrypted data does not compress.
+```text
+browser dashboard ----\
+                       >-- HTTP server -- open storages in memory -- log of commits -- blocks -- games -- Lichess studies
+programs with API key -/        |                                                                  ^
+                                +-- index.db: names, study IDs, hashes, sessions, usage            |
+                                +-- staging: encrypted blocks of big files (folder or S3) -- daily worker
+```
 
-Values over 1 MiB are not compressed, and decoding refuses to expand past 1 MiB, so a damaged or hostile stream cannot fill memory. Decoding rejects illegal moves, moves outside the first 2^k, wrong lengths, non-zero padding, extra data, a wrong checksum and a failed authentication. Partial data is never returned. All three formats stay readable.
+- `codec`: bytes to games and back. Knows nothing about Lichess.
+- `internal/server`: the Lichess client, accounts, storages, SQL, files, HTTP and the web page.
+- `cmd/chessdb`: starts the server, plus offline encode, decode and check.
+- `sdk`: small clients for the API.
 
-## 2. Storage on Lichess
+A storage key is never in the index, the staging area or a log line.
 
-Values and files take one path:
+## Storage format
 
-1. Compress, encrypt and encode. Refuse anything over 64 KiB after that, before contacting Lichess.
-2. Compare the games needed with what is left of the daily estimate. Refuse what does not fit.
-3. Upload up to 60 games per private study, as many studies as needed. Lichess allows 64 chapters, and a new study already holds an empty one.
-4. Read every study back, decode, and compare with the original bytes.
-5. Only then switch the index in one transaction. A failed upload or replacement keeps the old content.
-6. Delete the games that the index no longer names.
+**Moves.** Each game starts from the standard position. Before every half-move, sort all N legal moves by lowercase UCI text. With the largest k such that 2^k <= N, the next k bits, most significant first, pick the move at that index. A game that ends, or reaches 200 half-moves, is followed by a new one. Zeros pad the last move only. A game carries about 97 bytes.
 
-Every study the app creates is recorded before use. One that no entry names is free to reuse, and is marked when it may still hold games. The mark makes any interrupted upload, replacement or deletion cleanable later: the next write, or **Clean up** in the app, deletes our games from marked studies. The app never touches studies it did not create, or chapters it did not add. Lichess has no API to delete a study, so empty ones stay and are reused.
+**Stream.** A 16-byte header, then the content: 4 bytes format, 8 bytes content length, 4 bytes CRC32. Numbers are big-endian.
 
-Deleting removes the entry first, then the games. If Lichess cannot be reached, the games wait for Clean up.
+| Format | Content | CRC32 of |
+| --- | --- | --- |
+| `CDB1` | the bytes as they are | the bytes |
+| `CDB2` | DEFLATE, used only when smaller | the original bytes |
+| `CDB3` | 12-byte nonce and AES-256-GCM box | the box |
 
-### Limits
+Storages use `CDB3`. The first two are for offline files and old values, and stay readable.
 
-Lichess allows [1,000 imported games and 30 new studies a day](https://github.com/lichess-org/lila/blob/master/modules/web/src/main/Limiters.scala) per account, and 64 chapters per study. One request runs at a time, with a full minute of pause after a rate limit reply.
+**Block.** One `CDB3` stream of at most 63 games, all in one study. All its games carry `[Event "Chess-DB <block ID>"]`, an ID that says nothing about the content. It groups the games again and lets the app delete exactly what it uploaded. Inside the box, the first byte says what the block is:
 
-A game carries about 97 bytes, so a day holds about 95 KiB. The cap of 64 KiB is about 670 games in 12 studies: one such file fits in a day with room for small ones, and replacing it takes a second day. Before compression the cap is 1 MiB.
+- log block: `1`, 4 random bytes naming the commit, part number, number of parts, data
+- file block: `2`, data
 
-The app counts its own uploads over the last 24 hours and shows them as an estimate, since it cannot see Lichess's counter or other use of the account. The count is kept across accounts, so switching accounts does not reset it.
+**Commit.** The data of its log blocks, joined and expanded: kind, sequence number, time, 8 bytes of the previous commit's SHA-256, then the change:
 
-## 3. Accounts and keys
+- `c` storage created: its name
+- `s` SQL: 8 bytes of the new database image's SHA-256, the commit it restores or 0, then each changed 1 KiB page as an XOR with the page before
+- `f` file stored: name, type, size, SHA-256, file ID, and the study of each part. Block IDs come from the file ID, so they are not repeated
+- `d` file deleted: name
 
-- An entry belongs to the Lichess account it was stored on, by account ID. The app lists and changes only those of the connected account. Reconnecting an account brings its entries back.
-- The first write for an account makes a random 256-bit key in `account-<id>.key` in the data folder. It is never logged, sent to Lichess or committed.
-- The index stores a fingerprint of the key with each encrypted entry. If the key is missing or another one is in its place, reading and writing stop with a clear message, and no new key is made while encrypted entries exist.
-- The key can be exported and imported in the app. An import for another account, over a different key, or that does not match the stored entries is refused.
-- Entries from before encryption stay readable, are marked "Not encrypted", and are encrypted when replaced.
-- Uploaded games carry no key, name or bucket.
+The commits form a chain. Replaying it gives the exact database image, byte for byte, so `random()`, the current time and autoincrement need no special care. Every commit is checked against the hash it recorded.
 
-This protects games that someone else gets hold of. It does not protect against a person or program using the same computer account, or holding a copy of the data folder, which includes the key.
+**Studies.** Private, named "Chess-DB log" or "Chess-DB files". Log blocks of several commits share a study, and so do small files, because Lichess allows only 30 new studies a day. One study belongs to one storage.
 
-## 4. Buckets and files
+**Compression** comes before encryption, because encrypted data does not compress. Expanding is capped, so damaged data cannot fill memory.
 
-- A bucket name has 3 to 63 lowercase letters, digits or hyphens, and starts and ends with a letter or digit.
-- A file name has up to 512 bytes of UTF-8. `/` makes folders, and files can be listed by prefix. Empty, `.` and `..` parts, backslashes and control characters are refused.
-- The index keeps name, content type, size, stored size, time and SHA-256. A file is an entry with the key `bucket/name`, which cannot clash with a value because value keys have no `/`.
-- Uploading to an existing name replaces the file; the app asks first.
-- A bucket that still holds files cannot be deleted.
-- Downloads are always attachments with `nosniff` and a sandbox policy, so an uploaded HTML or SVG file never runs on the app's origin.
+## Rules for writing
 
-## 5. Server and app
+1. Work out the change on a copy in memory. Nothing visible changes yet.
+2. Refuse what is over a limit before contacting Lichess.
+3. Note each block in the index as unconfirmed, then upload it.
+4. Read it back from Lichess and compare every byte.
+5. In one transaction, confirm the blocks in the index. Only now is the write reported as done and visible to readers.
+6. On any failure, the write is dropped and its games are deleted. What cannot be deleted now stays on the unconfirmed list. It is ignored when opening and deleted before the next write.
 
-- Loopback only, with checks on the host name and the origin of browser requests.
-- `chessdb` without arguments starts the server and opens the browser. If it is already running, it only opens the browser.
-- The app is a console: a sidebar with Values, Files and Lichess and today's use; a table that can be searched and sorted; and a panel with the content, details, actions, and the replay board with the bits each move carries.
-- `chessdb backup` copies the index and the keys. The games stay on Lichess, and the Lichess login is left out. Restoring means starting with that folder and connecting the same account.
-- An index from an earlier version is upgraded on first start, after saving a copy. Each entry goes to the account recorded for its study. Entries whose account is unknown, and values that an earlier version kept in local files, are left in place and named in a message.
+What recovery reads is the same log that step 4 checked, so a write that was reported as done is never missing from recovery.
 
-## 6. Checks
+## Limits
 
-Automated tests use a fake Lichess server, never the real one: all formats, corruption, a decompression bomb, wrong and missing keys, two accounts, a file over several studies, binary and empty files, replacing, partial uploads, a rate limit partway, the daily limit, bad names, a bucket with files, backup and restore, upgrades, and requests from other websites.
+- Lichess allows [1,000 imported games and 30 new studies a day](https://github.com/lichess-org/lila/blob/master/modules/web/src/main/Limiters.scala) per account, and 64 chapters per study. Its [API rules](https://lichess.org/api) ask for one request at a time and a full minute of pause after a 429 reply. The whole server follows that, for all users together.
+- The app adds up its own uploads of the last 24 hours and calls that an estimate. It cannot see Lichess's counter or what else an account does. In local mode the sum covers all accounts, so switching does not reset it.
+- One SQL commit or directly uploaded file: 64 KiB after compression, about 700 games. One file: 4 MiB; what does not fit directly goes through stage 8.
+- Database: 4 MiB. One SQL request: 5 seconds, 1,000 rows, 1 MiB of results.
+- Opening a storage reads its whole log, so it gets slower as history grows. There are no snapshots yet; see Ideas.
 
-## Chess.com
+## Stages
 
-Not used. Its public API is read-only, its rules require every move to be your own, and writing would need automated play. The offline tools can still check that a downloaded Chess.com PGN parses.
+### 1. Codec
 
-## Later, if wanted
+Acceptance: every byte value, empty input and random multi-game data round-trip. Changed moves, missing, extra or reordered games, a wrong key, changed ciphertext and a decompression bomb are refused without partial output. Files made before compression still decode.
 
-Rebuilding a lost index from the studies alone. The games carry no key, file name, bucket or content type today.
+### 2. Storages
+
+- Creating one makes a random 256-bit key, shown once with copy and download. The dashboard asks for a confirmation that it was saved. The server holds it in memory only while the storage is open. Locking, disconnecting Lichess or a restart forgets it.
+- The storage ID is a fingerprint of the key, so a wrong key is recognised at once. The authenticated blocks prove it.
+- Opening lists the account's "Chess-DB log" studies, reads those that belong to the storage or are unknown, and replays the log. That is also recovery: on a new server, connect the same account and enter the key. It costs no extra games.
+- A missing or damaged commit stops the opening with a message. It never opens with part of the data as if it were whole.
+- Deleting needs the name typed, works without the key, and removes only games this app created in that storage's studies. Lichess has no API to delete a study, so empty ones stay and are reused.
+- A lost key cannot be recovered.
+
+Acceptance: wrong key, lock, restart, two storages and two accounts stay separate, recovery on an empty data folder, a missing chapter, leftovers of a failed upload are ignored and removed.
+
+### 3. SQL
+
+- Any SQLite statement except attaching databases, transaction control, vacuum, and pragmas that change settings. One request is one transaction and one commit. Parameters are supported.
+- Reads run on a copy and cost no games. Writes run one after another.
+
+Acceptance: replay equals the original image, including `random()`, `datetime('now')`, autoincrement, schema changes, blobs and triggers. A failed statement, upload or read-back changes nothing. Blocked statements, the time, result and size limits.
+
+### 4. Files
+
+- One bucket per storage. Names have up to 512 bytes of UTF-8, with `/` for folders, and can be listed by prefix. Empty, `.` and `..` parts, backslashes and control characters are refused.
+- Replacing uploads first and removes the old games after.
+- Downloads are attachments with `nosniff` and a sandbox policy, so uploaded HTML or SVG never runs on the app's origin.
+- Before uploading, the app shows the games needed and what is left today.
+
+Acceptance: empty, binary and multi-study files, replace, failed replace, partial upload, 429 partway, daily limit, bad names.
+
+### 5. API keys and clients
+
+- One key per storage, random, shown once, kept only as a hash. It can be rotated and revoked. It goes in the `Authorization` header.
+- It reaches that storage's SQL and files under `/api/v1/` and nothing else. If the storage is locked, the answer is `423`.
+- Other websites cannot call the API from a browser.
+- Clients for Go, JavaScript and Python.
+
+Acceptance: scope, rotation, revocation, locked storage.
+
+### 6. Dashboard
+
+- Account overview: today's use against the limits, when it frees up, history, recent activity. Storage overview: sizes, games, tables, files, API use and links to the studies. SQL editor with tables and schema. Files. Game browser with the board and what each move carries. Old values, read only.
+- Real numbers only. Light and dark, keyboard, phone width. Plain HTML, CSS and JavaScript.
+
+Acceptance: every main flow in a browser at desktop and phone width with a clean console.
+
+### 7. Hosted mode
+
+- An explicit setting. It refuses to start without a public HTTPS address, a server secret and an allowlist of Lichess accounts.
+- Sign-in with Lichess, no passwords. Sessions in `Secure`, `HttpOnly`, `SameSite` cookies that expire, stored as hashes. Requests that change something must come from the app's own origin.
+- Every storage, file, job, key and number is looked up together with the signed-in account.
+- Lichess tokens are encrypted at rest with the server secret. Storage keys stay in memory. Neither is ever logged.
+- Quotas per user for storages, open storages, waiting files, SQL time and memory, request size and API rate.
+- Users can delete their account and data, and read a short notice of what the server keeps.
+- Health check, clean shutdown, backup and restore of the index, and a guide for one recommended free host. Nothing is deployed from this repository.
+
+Acceptance: user A reaches nothing of user B by any route, sessions and forged requests, the allowlist, quotas, startup refusal, then a security review.
+
+### 8. Big files
+
+- The user sends the file once. The server compresses, encrypts and cuts it into blocks once, and stages the encrypted blocks: in an S3-compatible bucket when hosted, in the data folder when local. Then a worker sends a pack every day within a budget, by default half of the estimated limit, so that normal writes still work.
+- Nothing needs the key or the user while sending, so it continues after a restart, with the storage locked. The last step, adding the file to the log, waits until the storage is open.
+- Each block is marked before it is sent and read back after. After a crash, the worker looks on Lichess for the marked block before sending again, so none is missing or doubled.
+- Until it is finished, the file downloads from staging and is marked as not fully on Lichess, and recovery elsewhere cannot restore it. The staged copy is deleted only after all blocks were read back again and the whole file's checksum matches.
+- Users share the one connection to Lichess in turns, one block each. Pause, resume, cancel. Repeated refusals by Lichess pause the queue with a message.
+- Limits: 4 MiB per file, 16 MiB waiting per user, and enough free disk space in local mode.
+
+Acceptance, with a controlled clock and a fake S3 server: several days, the budget, restart partway, crash between upload and record, 429, cancel, a corrupted staged block, staging failures, a locked storage, fair turns, and the final check.
+
+### 9. Time travel
+
+- Pick a commit, open the database as it was then, run SELECTs, and see that commit's games. Restoring adds a new commit and erases nothing. All history is kept, back to the creation.
+- Covers the database only. Games of deleted or replaced files are gone.
+
+Acceptance: any earlier commit equals the image at that time; writes to it are refused; restore, then restore back.
+
+### 10. NoSQL (later)
+
+JSON documents in collections, as a layer over the SQL database, so that the log format stays the same.
+
+## Out of scope
+
+Open sign-up, billing, several Lichess accounts for one user, any way around Lichess limits, automated play, the S3 protocol as an API for users, and several server processes on one index. Local mode does not protect against programs running as the same user on the computer. In hosted mode, the operator could read an open storage from memory.
+
+## Decisions
+
+| Date | Decision | Reason |
+| --- | --- | --- |
+| 2026-12-30 | No Chess.com storage | Its public API is read-only, its rules require every move to be your own, and writing would need automated play |
+| 2026-12-30 | Lichess studies | A documented API to import and export games, with private studies |
+| 2026-12-31 | No project token; the server accepts this computer only (reverses the token per project) | It got in the way of one person on one computer. Still true for local mode |
+| 2026-12-31 | Compress before encoding | Games are the scarce resource |
+| 2026-12-31 | Lichess is the only storage (reverses local PGN files) | A local database already exists; the point is the games |
+| 2026-12-31 | A key per storage, shown once and never saved (reverses an automatic key per account, which was planned but not built) | People choose what to open, and the index alone opens nothing |
+| 2026-12-31 | Log database pages, not SQL text | Replaying text gives other results for random values and times |
+| 2026-12-31 | Keep the full log, no snapshots | Needed for time travel, and a snapshot costs games |
+| 2026-12-31 | No local value storage; old values are read only | Storages replace them |
+| 2026-12-31 | A hosted mode for a few invited users (reverses "local toy for one person, no hosting") | Big files take days, so the sender must run all day |
+| 2026-12-31 | Big files wait in an S3 bucket when hosted (reverses the data folder for that mode) | The user sends the file once and leaves |
+
+## Ideas, not scheduled
+
+- Snapshots, so that opening a long history is faster. Must keep time travel.
+- Sharing one storage with another person.
+- Ask Lichess for permission before others use a hosted server; a draft is planned with stage 7.
