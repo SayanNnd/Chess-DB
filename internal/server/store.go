@@ -1,455 +1,545 @@
-// Package server stores values as chess games on disk and serves them over HTTP.
+// Package server keeps SQL databases and files as encrypted chess games in
+// Lichess studies, and serves them over HTTP.
 package server
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
-
-	"github.com/SayanNnd/Chess-DB/codec"
 )
 
-var (
-	ErrNotFound = errors.New("not found")
+// Limits are explained in docs/plan.md. The operator can change some of them.
+type Limits struct {
+	AccountBytes int64 // everything in one account
+	UserGames    int   // per account in 24 hours
+	BigGames     int   // part of UserGames that big files may use
+	ServerGames  int   // for everyone in 24 hours
+	Storages     int   // per account
+	Requests     int   // API requests per account and minute
+}
+
+const (
+	MaxFileBytes = 1 << 20
+
+	maxDatabaseBytes = 2 << 20
+	maxCommitBytes   = 32 << 10 // of SQL changes, after compression
+	directBytes      = 16 << 10 // larger files, after compression, take the slow way
+	maxOpenStorages  = 3
+	maxNewStudies    = 28 // in 24 hours; Lichess allows 30
+	day              = 24 * time.Hour
 )
 
-const schema = `
-CREATE TABLE IF NOT EXISTS entries (
-	key TEXT PRIMARY KEY,
-	content_type TEXT NOT NULL,
-	size INTEGER NOT NULL,
-	digest BLOB NOT NULL,
-	games TEXT NOT NULL, -- JSON array of local PGN IDs or Lichess chapter IDs, in decode order
-	study TEXT NOT NULL DEFAULT '', -- Lichess study ID, or empty for local PGN files
-	stored INTEGER -- bytes after compression, or NULL for values from before it
-);
--- Every study this app created. One that no entry uses is free for the next write.
-CREATE TABLE IF NOT EXISTS studies (
-	id TEXT PRIMARY KEY,
-	owner TEXT NOT NULL
-);`
-
-// Store keeps the index in SQLite and the games in local PGN files or Lichess
-// studies. Local files are never changed or deleted once indexed, so readers
-// need no locking.
-type Store struct {
-	db      *sql.DB
-	dir     string
-	lichess *lichess
+// Config says how to run. PublicURL turns on hosted mode.
+type Config struct {
+	Dir        string
+	LichessURL string
+	PublicURL  string
+	Secret     string   // protects Lichess tokens at rest when hosted
+	Allow      []string // Lichess usernames that may sign in when hosted
+	S3         S3Config // staging for big files; a folder in Dir without it
+	Limits     Limits
 }
 
-type Entry struct {
-	Key         string `json:"key"`
-	ContentType string `json:"contentType"`
-	Size        int    `json:"size"`
-	Stored      int    `json:"stored"` // bytes after compression
-	Games       int    `json:"games"`
-	Store       string `json:"store"`
-	URL         string `json:"url,omitempty"` // the Lichess study
-}
+// DefaultLimits are the ones docs/plan.md lists.
+var DefaultLimits = Limits{AccountBytes: 5 << 20, UserGames: 500, BigGames: 400, ServerGames: 2000, Storages: 5, Requests: 60}
 
-// Open opens a data directory. lichessURL is normally https://lichess.org.
-func Open(dir, lichessURL string) (*Store, error) {
-	remote, err := newLichess(lichessURL, dir)
-	if err != nil {
-		return nil, err
+func (c Config) check() error {
+	l := c.Limits
+	if l.AccountBytes < 1 || l.UserGames < blockGames || l.BigGames < blockGames || l.ServerGames < blockGames || l.Storages < 1 || l.Requests < 1 {
+		return fmt.Errorf("the limits are too low: a block takes up to %d games", blockGames)
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "games"), 0o700); err != nil {
-		return nil, err
+	if l.UserGames > 1000 {
+		return errors.New("Lichess takes at most 1000 games a day from one account")
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "index.db")+
-		"?_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=foreign_keys(1)")
-	if err != nil {
-		return nil, err
-	}
-	if err := upgrade(db, dir); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("upgrade index: %w", err)
-	}
-	if _, err := db.Exec(schema); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("open index: %w", err)
-	}
-	// Indexes from before compression lack the stored column.
-	var current bool
-	err = db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_table_info('entries') WHERE name = 'stored')`).Scan(&current)
-	if err == nil && !current {
-		_, err = db.Exec(`ALTER TABLE entries ADD COLUMN stored INTEGER`)
-	}
-	if err != nil {
-		db.Close()
-		return nil, fmt.Errorf("upgrade index: %w", err)
-	}
-	if err := remote.adoptLogin(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("keep Lichess login: %w", err)
-	}
-	return &Store{db, dir, remote}, nil
-}
-
-func (s *Store) Close() error { return s.db.Close() }
-
-func (s *Store) gamePath(id string) string { return filepath.Join(s.dir, "games", id+".pgn") }
-
-func writeSynced(path, text string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	_, err = f.WriteString(text)
-	return errors.Join(err, f.Sync(), f.Close())
-}
-
-func (s *Store) readLocal(ids []string) (string, error) {
-	games := make([]string, len(ids))
-	for i, id := range ids {
-		b, err := os.ReadFile(s.gamePath(id))
-		if err != nil {
-			return "", err
-		}
-		games[i] = string(b)
-	}
-	return codec.Join(games), nil
-}
-
-// Put writes and verifies a fresh set of games, then switches the index to it.
-func (s *Store) Put(ctx context.Context, key, contentType string, value []byte, toLichess bool) (created bool, err error) {
-	packed := codec.Pack(value)
-	limit, place := MaxStoredBytes, "this server"
-	if toLichess {
-		limit, place = MaxLichessBytes, "Lichess"
-	}
-	if packed.Size() > limit {
-		return false, &Error{http.StatusRequestEntityTooLarge,
-			fmt.Sprintf("this value takes %d bytes after compression, and %s holds at most %d per value", packed.Size(), place, limit)}
-	}
-	games, err := packed.Games()
-	if err != nil {
-		return false, err
-	}
-	e := entry{contentType: contentType, size: len(value), stored: packed.Size()}
-	sum := sha256.Sum256(value)
-	e.digest = sum[:]
-	if toLichess {
-		return s.putLichess(ctx, key, e, games, value)
-	}
-	return s.putLocal(ctx, key, e, games, value)
-}
-
-func (s *Store) putLocal(ctx context.Context, key string, e entry, games []string, value []byte) (created bool, err error) {
-	ids := make([]string, len(games))
-	committing := false
-	defer func() {
-		// A failed commit may still have reached disk, so keep the games then.
-		if err != nil && !committing {
-			for _, id := range ids {
-				if id != "" {
-					os.Remove(s.gamePath(id))
-				}
-			}
-		}
-	}()
-	for i, g := range games {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		raw := make([]byte, 16)
-		rand.Read(raw)
-		ids[i] = hex.EncodeToString(raw)
-		if err := writeSynced(s.gamePath(ids[i]), g+"\n"); err != nil {
-			return false, err
-		}
-	}
-	stored, err := s.readLocal(ids)
-	if err != nil {
-		return false, err
-	}
-	if back, err := codec.Decode(stored); err != nil {
-		return false, fmt.Errorf("verify stored games: %w", err)
-	} else if !bytes.Equal(back, value) {
-		return false, errors.New("verify stored games: bytes differ")
-	}
-	e.ids = ids
-	committing = true
-	old, err := s.commit(ctx, key, e)
-	if err != nil {
-		return false, err
-	}
-	if old != nil && old.study != "" {
-		s.lichess.mu.Lock()
-		defer s.lichess.mu.Unlock()
-		s.clearReplaced(ctx, old)
-	}
-	return old == nil, nil
-}
-
-func (s *Store) putLichess(ctx context.Context, key string, e entry, games []string, value []byte) (created bool, err error) {
-	if len(games) > maxLichessGames {
-		return false, &Error{http.StatusRequestEntityTooLarge, fmt.Sprintf("this value needs %d games, and Lichess storage allows %d", len(games), maxLichessGames)}
-	}
-	s.lichess.mu.Lock()
-	defer s.lichess.mu.Unlock()
-	a, err := s.lichess.account()
-	if err != nil {
-		return false, err
-	}
-	if e.study, err = s.freeStudy(ctx, a); err != nil {
-		return false, err
-	}
-	e.ids, err = s.lichess.store(ctx, a.Token, e.study, games, value)
-	if err != nil {
-		// Best effort: the next write clears whatever this misses.
-		if cleanErr := s.lichess.clear(context.WithoutCancel(ctx), a.Token, e.study, nil); cleanErr != nil {
-			log.Printf("clean up failed write: %v", cleanErr)
-		}
-		return false, err
-	}
-	old, err := s.commit(ctx, key, e)
-	if err != nil {
-		return false, err
-	}
-	if old != nil && old.study != "" {
-		s.clearReplaced(ctx, old)
-	}
-	return old == nil, nil
-}
-
-// freeStudy returns an empty study of ours that no entry uses, creating one if needed.
-func (s *Store) freeStudy(ctx context.Context, a account) (string, error) {
-	for {
-		var id string
-		err := s.db.QueryRowContext(ctx, `SELECT id FROM studies WHERE owner = ?
-			AND id NOT IN (SELECT study FROM entries) LIMIT 1`, a.User).Scan(&id)
-		if errors.Is(err, sql.ErrNoRows) {
-			break
-		}
-		if err != nil {
-			return "", err
-		}
-		err = s.lichess.clear(ctx, a.Token, id, nil)
-		if !errors.Is(err, errGone) {
-			return id, err
-		}
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM studies WHERE id = ?`, id); err != nil {
-			return "", err
-		}
-	}
-	id, err := s.lichess.createStudy(ctx, a.Token)
-	if err != nil {
-		return "", err
-	}
-	_, err = s.db.ExecContext(context.WithoutCancel(ctx), `INSERT INTO studies (id, owner) VALUES (?, ?)`, id, a.User)
-	return id, err
-}
-
-// clearReplaced removes a value that the index no longer names. Failure is not
-// an error for the caller: freeStudy clears the study before reusing it.
-func (s *Store) clearReplaced(ctx context.Context, old *entry) {
-	a, err := s.studyAccount(ctx, old.study)
-	if err == nil {
-		err = s.lichess.clear(ctx, a.Token, old.study, old.ids)
-	}
-	if err != nil {
-		log.Printf("clear replaced value: %v", err)
-	}
-}
-
-// studyAccount returns the connected account if it owns the study.
-func (s *Store) studyAccount(ctx context.Context, study string) (account, error) {
-	a, err := s.lichess.account()
-	if err != nil {
-		return a, err
-	}
-	var owner string
-	if err := s.db.QueryRowContext(ctx, `SELECT owner FROM studies WHERE id = ?`, study).Scan(&owner); err != nil {
-		return a, err
-	}
-	if owner != a.User {
-		return a, &Error{http.StatusConflict, "this value is stored on the Lichess account " + owner + ", connect that account"}
-	}
-	return a, nil
-}
-
-type entry struct {
-	contentType string
-	size        int
-	stored      int
-	digest      []byte
-	ids         []string
-	study       string
-}
-
-// commit points the key at e and returns the entry it replaced, if any.
-func (s *Store) commit(ctx context.Context, key string, e entry) (old *entry, err error) {
-	list, err := json.Marshal(e.ids)
-	if err != nil {
-		return nil, err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	previous, err := lookup(ctx, tx, key)
-	if err == nil {
-		old = &previous
-	} else if !errors.Is(err, ErrNotFound) {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO entries (key, content_type, size, digest, games, study, stored)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`, key, e.contentType, e.size, e.digest, string(list), e.study, e.stored); err != nil {
-		return nil, err
-	}
-	return old, tx.Commit()
-}
-
-type queryer interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-func lookup(ctx context.Context, db queryer, key string) (e entry, err error) {
-	var list string
-	err = db.QueryRowContext(ctx, `SELECT content_type, size, digest, games, study FROM entries WHERE key = ?`, key).
-		Scan(&e.contentType, &e.size, &e.digest, &list, &e.study)
-	if errors.Is(err, sql.ErrNoRows) {
-		return e, ErrNotFound
-	}
-	if err != nil {
-		return e, err
-	}
-	return e, json.Unmarshal([]byte(list), &e.ids)
-}
-
-// games finds a key and reads its games from wherever they are stored.
-func (s *Store) games(ctx context.Context, key string, allowViewed bool) (entry, string, error) {
-	e, err := lookup(ctx, s.db, key)
-	if err != nil {
-		return e, "", err
-	}
-	if e.study != "" {
-		s.lichess.mu.Lock()
-		defer s.lichess.mu.Unlock()
-		// A write may have replaced the study while this waited.
-		if e, err = lookup(ctx, s.db, key); err != nil {
-			return e, "", err
-		}
-	}
-	if e.study == "" {
-		pgn, err := s.readLocal(e.ids)
-		return e, pgn, err
-	}
-	a, err := s.studyAccount(ctx, e.study)
-	if err != nil {
-		return e, "", err
-	}
-	if allowViewed && s.lichess.viewed == e.study+strings.Join(e.ids, ",") {
-		return e, s.lichess.viewedPGN, nil
-	}
-	pgn, err := s.lichess.readGames(ctx, a.Token, e.study, e.ids)
-	return e, pgn, err
-}
-
-// Get replays the stored games and returns the value only if its digest matches.
-func (s *Store) Get(ctx context.Context, key string) (value []byte, contentType string, err error) {
-	e, pgn, err := s.games(ctx, key, false)
-	if err != nil {
-		return nil, "", err
-	}
-	value, err = codec.Decode(pgn)
-	if err != nil {
-		return nil, "", err
-	}
-	if sum := sha256.Sum256(value); !bytes.Equal(sum[:], e.digest) {
-		return nil, "", errors.New("digest mismatch")
-	}
-	return value, e.contentType, nil
-}
-
-// Game returns the nth game of a value, counting from 1, with its encoding trace.
-// The viewer asks for games right after Get, so it may reuse that download.
-func (s *Store) Game(ctx context.Context, key string, n int) (*codec.GameTrace, error) {
-	e, pgn, err := s.games(ctx, key, true)
-	if err != nil {
-		return nil, err
-	}
-	if n < 1 || n > len(e.ids) {
-		return nil, ErrNotFound
-	}
-	return codec.Trace(pgn, n)
-}
-
-// Delete removes the index entry. Local PGN files stay; Lichess chapters are
-// deleted first, so a failure leaves the entry to try again.
-func (s *Store) Delete(ctx context.Context, key string) error {
-	e, err := lookup(ctx, s.db, key)
-	if err == nil && e.study != "" {
-		s.lichess.mu.Lock()
-		defer s.lichess.mu.Unlock()
-		e, err = lookup(ctx, s.db, key)
-	}
-	if errors.Is(err, ErrNotFound) {
+	if c.PublicURL == "" {
 		return nil
 	}
+	u, err := url.Parse(c.PublicURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" || strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.User != nil {
+		return errors.New("hosted mode needs the public address as https://NAME, without a path")
+	}
+	if len(c.Secret) < 32 {
+		return errors.New("hosted mode needs a server secret of at least 32 random characters")
+	}
+	if len(c.Allow) == 0 {
+		return errors.New("hosted mode needs a list of the Lichess accounts that may sign in")
+	}
+	return nil
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS accounts (
+	id TEXT PRIMARY KEY, -- Lichess username in lower case
+	name TEXT NOT NULL,
+	token BLOB, -- sealed, or NULL when disconnected
+	accepted INTEGER, -- when the fair-use notice was accepted
+	suspended INTEGER NOT NULL DEFAULT 0,
+	budget INTEGER, -- games a day for big files, if the user lowered it
+	created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (hash BLOB PRIMARY KEY, account TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS storages (
+	account TEXT NOT NULL,
+	id TEXT NOT NULL, -- fingerprint of the key
+	name TEXT NOT NULL,
+	created INTEGER NOT NULL,
+	seq INTEGER NOT NULL, -- the last commit, and its hash
+	head BLOB NOT NULL,
+	db_bytes INTEGER NOT NULL,
+	log_bytes INTEGER NOT NULL,
+	file_bytes INTEGER NOT NULL,
+	files INTEGER NOT NULL,
+	api_hash BLOB UNIQUE,
+	PRIMARY KEY (account, id)
+);
+-- Every study this app made or recognised. One without a storage is free for the next write.
+CREATE TABLE IF NOT EXISTS studies (
+	id TEXT PRIMARY KEY,
+	account TEXT NOT NULL,
+	storage TEXT,
+	kind TEXT NOT NULL, -- log or file
+	chapters INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS studies_account ON studies (account, kind, storage);
+-- A block is a group of games that belong together.
+CREATE TABLE IF NOT EXISTS blocks (
+	id TEXT PRIMARY KEY,
+	account TEXT NOT NULL,
+	storage TEXT NOT NULL,
+	study TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	games INTEGER NOT NULL,
+	seq INTEGER NOT NULL, -- the commit it belongs to, or 0 for a big file still being sent
+	state INTEGER NOT NULL -- 0 not confirmed, 1 live, 2 to be deleted from Lichess
+);
+CREATE INDEX IF NOT EXISTS blocks_storage ON blocks (account, storage, state);
+CREATE INDEX IF NOT EXISTS blocks_study ON blocks (study);
+CREATE TABLE IF NOT EXISTS usage (account TEXT NOT NULL, at INTEGER NOT NULL, games INTEGER NOT NULL, studies INTEGER NOT NULL, big INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS usage_at ON usage (at);
+CREATE TABLE IF NOT EXISTS api_use (account TEXT NOT NULL, storage TEXT NOT NULL, day INTEGER NOT NULL, requests INTEGER NOT NULL, PRIMARY KEY (account, storage, day));
+CREATE TABLE IF NOT EXISTS activity (account TEXT NOT NULL, storage TEXT NOT NULL, at INTEGER NOT NULL, text TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS activity_account ON activity (account, at);
+-- Big files on their way to Lichess.
+CREATE TABLE IF NOT EXISTS jobs (
+	id TEXT PRIMARY KEY, -- also the ID of the file
+	account TEXT NOT NULL,
+	storage TEXT NOT NULL,
+	meta BLOB NOT NULL, -- name, type and checksum, sealed with the storage key
+	size INTEGER NOT NULL,
+	parts BLOB NOT NULL, -- length and SHA-256 of each staged block
+	games INTEGER NOT NULL,
+	sent INTEGER NOT NULL DEFAULT 0,
+	checked INTEGER NOT NULL DEFAULT 0,
+	paused INTEGER NOT NULL DEFAULT 0,
+	problem TEXT NOT NULL DEFAULT '',
+	created INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jobs_account ON jobs (account);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- Values from before storages. They are read only.
+CREATE TABLE IF NOT EXISTS old_values (
+	id INTEGER PRIMARY KEY, key TEXT NOT NULL, content_type TEXT NOT NULL, size INTEGER NOT NULL, digest BLOB NOT NULL,
+	games TEXT NOT NULL, -- JSON array of chapter IDs
+	study TEXT NOT NULL, account TEXT NOT NULL
+);
+PRAGMA user_version = 2;`
+
+const (
+	statePending = iota
+	stateLive
+	stateGarbage
+)
+
+// Store is the state of one server. The games on Lichess are the data; the
+// index in SQLite says where they are, and can be rebuilt from them.
+type Store struct {
+	db        *sql.DB
+	dir       string
+	publicURL string
+	lichess   *lichess
+	sealer    sealer
+	staging   staging
+	limits    Limits
+	allow     map[string]bool
+	now       func() time.Time
+
+	work chan struct{} // tells the worker that there is something to do
+
+	mu      sync.Mutex
+	logins  map[string]pendingLogin
+	open    map[string]*storage // by account/ID
+	turns   map[string]*turn
+	retry   map[string]retry // when the worker may try an account again
+	windows map[string]*window
+	tokens  map[string]unsealed // by account
+	apiUse  map[apiDay]int      // not yet in the index
+}
+
+// Open opens a data directory.
+func Open(c Config) (*Store, error) {
+	if err := c.check(); err != nil {
+		return nil, err
+	}
+	remote, err := newLichess(c.LichessURL)
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{
+		dir: c.Dir, publicURL: strings.TrimRight(c.PublicURL, "/"), lichess: remote, sealer: newSealer(c.Secret), limits: c.Limits,
+		allow: map[string]bool{}, now: time.Now, work: make(chan struct{}, 1),
+		logins: map[string]pendingLogin{}, open: map[string]*storage{}, turns: map[string]*turn{},
+		retry: map[string]retry{}, windows: map[string]*window{}, tokens: map[string]unsealed{}, apiUse: map[apiDay]int{},
+	}
+	for _, name := range c.Allow {
+		s.allow[strings.ToLower(name)] = true
+	}
+	if err := os.MkdirAll(c.Dir, 0o700); err != nil {
+		return nil, err
+	}
+	if s.staging, err = newStaging(c.S3, filepath.Join(c.Dir, "staging")); err != nil {
+		return nil, err
+	}
+	if s.db, err = openIndex(c.Dir); err != nil {
+		return nil, err
+	}
+	err = s.upgrade()
+	if err == nil {
+		// What a stopped server left unconfirmed was never reported as done.
+		_, err = s.db.Exec(`UPDATE blocks SET state = ? WHERE state = ? AND seq > 0`, stateGarbage, statePending)
+	}
+	if err != nil {
+		s.db.Close()
+		return nil, fmt.Errorf("open index: %w", err)
+	}
+	s.lichess.allowed = func() error {
+		if paused, err := s.Paused(); err != nil || paused {
+			return errors.Join(err, errPaused)
+		}
+		return nil
+	}
+	return s, nil
+}
+
+func openIndex(dir string) (*sql.DB, error) {
+	return sql.Open("sqlite", filepath.Join(dir, "index.db")+
+		"?_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)")
+}
+
+// OpenIndex opens only the index, next to a running server, for the operator's
+// commands and backups.
+func OpenIndex(dir string) (*Store, error) {
+	db, err := openIndex(dir)
+	if err != nil {
+		return nil, err
+	}
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 2 {
+		db.Close()
+		return nil, errors.Join(err, errors.New("start the server once first, it upgrades this folder"))
+	}
+	return &Store{db: db, dir: dir, staging: folder(filepath.Join(dir, "staging")), now: time.Now}, nil
+}
+
+func (s *Store) Close() error { return errors.Join(s.saveAPIUse(context.Background()), s.db.Close()) }
+
+func (s *Store) hosted() bool { return s.publicURL != "" }
+
+func (s *Store) tx(ctx context.Context, change func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if e.study != "" {
-		a, err := s.studyAccount(ctx, e.study)
+	defer tx.Rollback()
+	if err := change(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// turn lets one caller at a time work on a name. It exists only while someone wants it.
+type turn struct {
+	busy  chan struct{}
+	users int
+}
+
+// hold makes the caller the only one working on a name until it calls release.
+// To avoid deadlocks, take a storage before its account.
+func (s *Store) hold(ctx context.Context, name string) (release func(), err error) {
+	s.mu.Lock()
+	t := s.turns[name]
+	if t == nil {
+		t = &turn{busy: make(chan struct{}, 1)}
+		s.turns[name] = t
+	}
+	t.users++
+	s.mu.Unlock()
+	leave := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if t.users--; t.users == 0 {
+			delete(s.turns, name)
+		}
+	}
+	select {
+	case t.busy <- struct{}{}:
+		return func() { <-t.busy; leave() }, nil
+	case <-ctx.Done():
+		leave()
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Store) note(ctx context.Context, account, storage, format string, args ...any) {
+	// Only a line on the dashboard, so failing to write it is not worth an error.
+	s.db.ExecContext(ctx, `INSERT INTO activity (account, storage, at, text) VALUES (?, ?, ?, ?)`,
+		account, storage, s.now().Unix(), strings.Replace(fmt.Sprintf(format, args...), " 1 games", " 1 game", 1))
+}
+
+// ---- Limits ----
+
+type usage struct {
+	Games   int // in the last 24 hours, by this account
+	Big     int // part of Games
+	Studies int
+	Server  int // games by everyone
+}
+
+func (s *Store) usage(ctx context.Context, account string) (u usage, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT
+		coalesce(sum(games) FILTER (WHERE account = ?1), 0),
+		coalesce(sum(games) FILTER (WHERE account = ?1 AND big), 0),
+		coalesce(sum(studies) FILTER (WHERE account = ?1), 0),
+		coalesce(sum(games), 0) FROM usage WHERE at > ?2`, account, s.now().Add(-day).Unix()).
+		Scan(&u.Games, &u.Big, &u.Studies, &u.Server)
+	return u, err
+}
+
+// freeAt says when enough games of the last 24 hours are old enough.
+// A condition picks which games count.
+func (s *Store) freeAt(ctx context.Context, need int, condition string, args ...any) (time.Time, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT at, games FROM usage WHERE at > ? AND `+condition+` ORDER BY at`,
+		append([]any{s.now().Add(-day).Unix()}, args...)...)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer rows.Close()
+	at := s.now().Unix()
+	for need > 0 && rows.Next() {
+		var games int
+		if err := rows.Scan(&at, &games); err != nil {
+			return time.Time{}, err
+		}
+		need -= games
+	}
+	return time.Unix(at, 0).Add(day), rows.Err()
+}
+
+// room refuses to send more games than the limits allow today.
+func (s *Store) room(ctx context.Context, a account, games int, big bool) error {
+	u, err := s.usage(ctx, a.ID)
+	if err != nil {
+		return err
+	}
+	for _, l := range []struct {
+		used, limit int
+		who, sql    string
+		args        []any
+		on          bool
+	}{
+		{u.Games, s.limits.UserGames, "your account", `account = ?`, []any{a.ID}, true},
+		{u.Big, a.Budget, "big files in your account", `account = ? AND big`, []any{a.ID}, big},
+		{u.Server, s.limits.ServerGames, "this whole server", `true`, nil, true},
+	} {
+		if !l.on || l.used+games <= l.limit {
+			continue
+		}
+		if games > l.limit {
+			return &Error{Status: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("this needs %d games, more than %s may send in a day (%d)", games, l.who, l.limit)}
+		}
+		at, err := s.freeAt(ctx, l.used+games-l.limit, l.sql, l.args...)
 		if err != nil {
 			return err
 		}
-		if err := s.lichess.clear(ctx, a.Token, e.study, e.ids); err != nil && !errors.Is(err, errGone) {
-			return err
-		}
+		return &Error{Status: http.StatusTooManyRequests, RetryAt: at, Message: fmt.Sprintf("this needs %d games, and %s has %d of %d left today. There is room again at %s",
+			games, l.who, max(0, l.limit-l.used), l.limit, at.UTC().Format("2006-01-02 15:04 UTC"))}
 	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM entries WHERE key = ?`, key)
+	return nil
+}
+
+// space returns the bytes an account uses: files at their original size, files
+// on their way, databases and their history.
+func (s *Store) space(ctx context.Context, account string) (used int64, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT
+		(SELECT coalesce(sum(db_bytes + log_bytes + file_bytes), 0) FROM storages WHERE account = ?1) +
+		(SELECT coalesce(sum(size), 0) FROM jobs WHERE account = ?1)`, account).Scan(&used)
+	return used, err
+}
+
+// fits refuses to grow an account over its limit. The caller holds the account.
+func (s *Store) fits(ctx context.Context, account string, grow int64) error {
+	used, err := s.space(ctx, account)
+	if err != nil || grow <= 0 || used+grow <= s.limits.AccountBytes {
+		return err
+	}
+	return &Error{Status: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("your account has %d of %d bytes in use and %d free, and this needs %d. Delete files or storages to make room",
+		used, s.limits.AccountBytes, max(0, s.limits.AccountBytes-used), grow)}
+}
+
+type window struct {
+	start time.Time
+	count int
+}
+
+// perMinute counts something and refuses it over a limit. The caller holds s.mu.
+func (s *Store) perMinute(name string, limit int, what string) error {
+	now := s.now()
+	w := s.windows[name]
+	if w == nil || now.Sub(w.start) >= time.Minute {
+		w = &window{start: now}
+		s.windows[name] = w
+	}
+	if w.count++; w.count > limit {
+		return &Error{Status: http.StatusTooManyRequests, RetryAt: w.start.Add(time.Minute), Message: fmt.Sprintf("more than %d %s in a minute", limit, what)}
+	}
+	return nil
+}
+
+type apiDay struct {
+	account, storage string
+	day              int64
+}
+
+// countRequest limits how often an account's programs may call the API. The
+// totals are saved by the worker, because waiting for the disk took longer
+// than the request itself.
+func (s *Store) countRequest(account, storage string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.perMinute("api/"+account, s.limits.Requests, "API requests"); err != nil {
+		return err
+	}
+	s.apiUse[apiDay{account, storage, s.now().Unix() / 86400}]++
+	return nil
+}
+
+func (s *Store) saveAPIUse(ctx context.Context) error {
+	s.mu.Lock()
+	use := s.apiUse
+	s.apiUse = map[apiDay]int{}
+	s.mu.Unlock()
+	if len(use) == 0 {
+		return nil
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		for d, n := range use {
+			if _, err := tx.Exec(`INSERT INTO api_use SELECT account, id, ?, ? FROM storages WHERE account = ? AND id = ?
+				ON CONFLICT DO UPDATE SET requests = requests + excluded.requests`, d.day, n, d.account, d.storage); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// mayRead limits how often an account makes this server read from Lichess.
+func (s *Store) mayRead(a account) error {
+	if a.Token == "" {
+		return errNotConnected
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.perMinute("read/"+a.ID, s.limits.Requests, "reads from Lichess")
+}
+
+// ---- For the operator ----
+
+func (s *Store) Paused() (paused bool, err error) {
+	err = s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'paused')`).Scan(&paused)
+	return paused, err
+}
+
+// Pause stops or allows all traffic to Lichess, also for a running server.
+func (s *Store) Pause(on bool) error {
+	query := `DELETE FROM settings WHERE key = 'paused'`
+	if on {
+		query = `INSERT OR REPLACE INTO settings VALUES ('paused', '1')`
+	}
+	_, err := s.db.Exec(query)
 	return err
 }
 
-func (s *Store) List(ctx context.Context) ([]Entry, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key, content_type, size, coalesce(stored, size), json_array_length(games), study FROM entries ORDER BY key`)
+// Suspend takes away or gives back an account's right to write.
+func (s *Store) Suspend(name string, on bool) error {
+	r, err := s.db.Exec(`UPDATE accounts SET suspended = ? WHERE id = ?`, on, strings.ToLower(name))
+	if err != nil {
+		return err
+	}
+	if n, err := r.RowsAffected(); err != nil || n == 0 {
+		return errors.Join(err, fmt.Errorf("no account named %s", name))
+	}
+	return nil
+}
+
+// Users lists the accounts with their use, for the operator.
+func (s *Store) Users() ([]string, error) {
+	rows, err := s.db.Query(`SELECT a.name, a.suspended,
+		(SELECT coalesce(sum(games), 0) FROM usage u WHERE u.account = a.id AND at > ?),
+		(SELECT coalesce(sum(db_bytes + log_bytes + file_bytes), 0) FROM storages s WHERE s.account = a.id)
+		FROM accounts a ORDER BY a.id`, s.now().Add(-day).Unix())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	list := []Entry{}
+	var lines []string
 	for rows.Next() {
-		var e Entry
-		var study string
-		if err := rows.Scan(&e.Key, &e.ContentType, &e.Size, &e.Stored, &e.Games, &study); err != nil {
+		var name string
+		var suspended bool
+		var games, size int
+		if err := rows.Scan(&name, &suspended, &games, &size); err != nil {
 			return nil, err
 		}
-		e.Store = "local"
-		if study != "" {
-			e.Store, e.URL = "lichess", s.lichess.base+"/study/"+study
+		line := fmt.Sprintf("%s: %d games in 24 hours, %d bytes", name, games, size)
+		if suspended {
+			line += ", suspended"
 		}
-		list = append(list, e)
+		lines = append(lines, line)
 	}
-	return list, rows.Err()
+	return lines, rows.Err()
 }
 
-// Backup copies the index and games into a new directory usable as a data directory.
-// Lichess tokens are left out, and values on Lichess are only referenced.
+// Backup copies the index into a new directory that works as a data directory.
+// Lichess tokens and sessions are left out. The data itself is on Lichess.
 func (s *Store) Backup(dest string) error {
 	if err := os.Mkdir(dest, 0o700); err != nil {
 		return err
 	}
-	// Index first: every game it names is already on disk and is never removed.
-	if _, err := s.db.Exec(`VACUUM INTO ?`, filepath.Join(dest, "index.db")); err != nil {
+	file := filepath.Join(dest, "index.db")
+	if _, err := s.db.Exec(`VACUUM INTO ?`, file); err != nil {
 		return err
 	}
-	return os.CopyFS(filepath.Join(dest, "games"), os.DirFS(filepath.Join(s.dir, "games")))
+	db, err := sql.Open("sqlite", file+"?_pragma=journal_mode(DELETE)")
+	if err != nil {
+		return err
+	}
+	// VACUUM, or the deleted secrets would stay in unused pages of the file.
+	_, err = db.Exec(`UPDATE accounts SET token = NULL; DELETE FROM sessions; VACUUM`)
+	if err = errors.Join(err, db.Close()); err != nil {
+		return err
+	}
+	if folder, ok := s.staging.(folder); ok {
+		if err := os.CopyFS(filepath.Join(dest, "staging"), os.DirFS(string(folder))); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }

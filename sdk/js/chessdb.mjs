@@ -1,49 +1,83 @@
-/** Error for any non-success response. `status` is the HTTP status code. */
+// A small client for the Chess-DB API, for Node. A client reaches one storage,
+// the one its API key belongs to, while that storage is open.
+
+/**
+ * Any answer other than success. Status 423 means that the storage is locked,
+ * 429 or 503 that there is no room now; `retryAt` is then a Date.
+ */
 export class ChessDBError extends Error {
-  constructor(status, message) {
+  constructor(status, message, retryAt) {
     super(`chessdb: ${status}: ${message}`);
     this.name = 'ChessDBError';
     this.status = status;
+    this.retryAt = retryAt && new Date(retryAt);
   }
 }
 
+// Integers past 2^53 become BigInt instead of losing digits.
+const toValue = (_, value, context) => {
+  if (Number.isInteger(value) && !Number.isSafeInteger(value) && /^-?\d+$/.test(context?.source ?? '')) return BigInt(context.source);
+  if (typeof value?.base64 === 'string') return new Uint8Array(Buffer.from(value.base64, 'base64'));
+  return value;
+};
+const toJSON = value => typeof value === 'bigint' ? JSON.rawJSON(String(value))
+  : value instanceof Uint8Array ? { base64: Buffer.from(value).toString('base64') } : value;
+
+const filePath = name => 'files/' + name.split('/').map(encodeURIComponent).join('/');
+
 export class Client {
   #base;
+  #key;
 
-  constructor(baseURL) {
-    this.#base = baseURL.replace(/\/+$/, '');
+  /** The server is an address such as http://127.0.0.1:8347. */
+  constructor(server, apiKey) {
+    this.#base = server.replace(/\/+$/, '') + '/api/v1/';
+    this.#key = apiKey;
   }
 
-  /** Stores bytes (Uint8Array or string). Resolves to true if created, false if replaced. */
-  async put(key, value, contentType = 'application/octet-stream') {
-    const body = typeof value === 'string' ? new TextEncoder().encode(value) : value;
-    const res = await this.#send('PUT', key, { body, headers: { 'Content-Type': contentType } });
-    return res.status === 201;
+  /**
+   * Runs one or more statements as one transaction. Resolves to
+   * { results: [{ columns, rows, changes, lastInsertId }], commit, games }.
+   */
+  async sql(text, params = []) {
+    const body = JSON.stringify({ sql: text, params: params.map(toJSON) });
+    const res = await this.#send('POST', 'sql', body, 'application/json');
+    return JSON.parse(await res.text(), toValue);
   }
 
-  /** Resolves to { value: Uint8Array, contentType: string }. */
-  async get(key) {
-    const res = await this.#send('GET', key);
-    return {
-      value: new Uint8Array(await res.arrayBuffer()),
-      contentType: res.headers.get('Content-Type') ?? '',
-    };
+  /** Lists the files whose names start with a prefix. */
+  async files(prefix = '') {
+    return (await (await this.#send('GET', 'files?prefix=' + encodeURIComponent(prefix))).json()).files;
   }
 
-  async delete(key) {
-    await this.#send('DELETE', key);
+  /**
+   * Stores a Uint8Array or string, or replaces it. A big file is refused with
+   * status 413, unless `queue` is true: then the server sends it over several
+   * days. Resolves to true if that is the case.
+   */
+  async put(name, data, contentType = 'application/octet-stream', { queue = false } = {}) {
+    return (await this.#send('PUT', filePath(name) + (queue ? '?queue=1' : ''), data, contentType)).status === 202;
   }
 
-  async #send(method, key, { body, headers } = {}) {
-    const res = await fetch(`${this.#base}/v1/keys/${encodeURIComponent(key)}`, {
+  /** Resolves to a Uint8Array. */
+  async get(name) {
+    return new Uint8Array(await (await this.#send('GET', filePath(name))).arrayBuffer());
+  }
+
+  async delete(name) {
+    await this.#send('DELETE', filePath(name));
+  }
+
+  async #send(method, path, body, contentType) {
+    const res = await fetch(this.#base + path, {
       method,
       body,
-      headers,
-      redirect: 'error', // never carry data to another host
-      signal: AbortSignal.timeout(30_000),
+      headers: { Authorization: `Bearer ${this.#key}`, ...(contentType && { 'Content-Type': contentType }) },
+      redirect: 'error', // never carry the key to another host
+      signal: AbortSignal.timeout(180_000), // a write goes to Lichess and back
     });
     if (res.ok) return res;
     const detail = await res.json().catch(() => null);
-    throw new ChessDBError(res.status, detail?.error ?? res.statusText);
+    throw new ChessDBError(res.status, detail?.error ?? res.statusText, detail?.retryAt);
   }
 }

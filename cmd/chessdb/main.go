@@ -1,8 +1,9 @@
-// Command chessdb encodes files as chess games and serves them as a key-value store.
+// Command chessdb keeps SQL databases and files as chess games on Lichess.
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,8 +12,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,60 +25,100 @@ import (
 	"github.com/SayanNnd/Chess-DB/internal/server"
 )
 
+const defaultAddr = "127.0.0.1:8347"
+
 const usage = `Usage:
+  chessdb                                    (starts the server and opens the browser)
+  chessdb serve [-data DIR] [-addr HOST:PORT] [-hosted]
   chessdb encode FILE GAMES.pgn
   chessdb decode GAMES.pgn FILE
   chessdb check GAMES.pgn                    (checks that any PGN parses; stores nothing)
-  chessdb serve [-data DIR] [-addr HOST:PORT] [-lichess URL]
-  chessdb backup [-data DIR] NEW_DIR`
+  chessdb backup [-data DIR] NEW_DIR
+  chessdb admin [-data DIR] users | pause | resume | suspend USER | unsuspend USER
 
-const lichessURL = "https://lichess.org"
+Settings for limits, hosted mode and staging come from the environment, see docs/hosting.md.`
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	args := os.Args[1:]
+	if err := run(args); err != nil {
 		fmt.Fprintln(os.Stderr, "chessdb:", err)
+		if len(args) == 0 {
+			// Started with a double click, the window would close before anyone reads this.
+			fmt.Fprint(os.Stderr, "Press Enter to close.")
+			fmt.Scanln()
+		}
 		os.Exit(1)
 	}
 }
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New(usage)
+		return serve("data", defaultAddr, false, true)
 	}
 	command, args := args[0], args[1:]
 	flags := flag.NewFlagSet(command, flag.ExitOnError)
 	flags.Usage = func() { fmt.Fprintln(os.Stderr, usage) }
+	data := "data"
+	if command == "serve" || command == "backup" || command == "admin" {
+		flags.StringVar(&data, "data", data, "")
+	}
+	wrong := errors.New(usage)
 	switch command {
 	case "encode", "decode":
 		flags.Parse(args)
 		if flags.NArg() != 2 {
-			return errors.New(usage)
+			return wrong
 		}
 		return convert(command, flags.Arg(0), flags.Arg(1))
 	case "check":
 		flags.Parse(args)
 		if flags.NArg() != 1 {
-			return errors.New(usage)
+			return wrong
 		}
 		return check(flags.Arg(0), os.Stdout)
 	case "serve":
-		data := flags.String("data", "data", "")
-		addr := flags.String("addr", "127.0.0.1:8347", "")
-		lichess := flags.String("lichess", lichessURL, "")
+		addr := flags.String("addr", defaultAddr, "")
+		hosted := flags.Bool("hosted", false, "")
 		flags.Parse(args)
 		if flags.NArg() != 0 {
-			return errors.New(usage)
+			return wrong
 		}
-		return serve(*data, *addr, *lichess)
+		return serve(data, *addr, *hosted, false)
 	case "backup":
-		data := flags.String("data", "data", "")
 		flags.Parse(args)
 		if flags.NArg() != 1 {
-			return errors.New(usage)
+			return wrong
 		}
-		return backup(*data, flags.Arg(0))
+		store, err := existing(data)
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		return store.Backup(flags.Arg(0))
+	case "admin":
+		flags.Parse(args)
+		store, err := existing(data)
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		switch strings.Join(flags.Args(), " ") {
+		case "users":
+			lines, err := store.Users()
+			for _, line := range lines {
+				fmt.Println(line)
+			}
+			return err
+		case "pause":
+			return store.Pause(true)
+		case "resume":
+			return store.Pause(false)
+		}
+		if what := flags.Arg(0); flags.NArg() == 2 && (what == "suspend" || what == "unsuspend") {
+			return store.Suspend(flags.Arg(1), what == "suspend")
+		}
 	}
-	return errors.New(usage)
+	return wrong
 }
 
 func convert(command, in, out string) error {
@@ -83,10 +128,7 @@ func convert(command, in, out string) error {
 	}
 	var output []byte
 	if command == "encode" {
-		games, err := codec.Encode(input)
-		if err != nil {
-			return err
-		}
+		games := codec.Encode(input)
 		output = []byte(codec.Join(games))
 	} else if output, err = codec.Decode(string(input)); err != nil {
 		return err
@@ -114,7 +156,7 @@ func check(in string, out io.Writer) error {
 	}
 	halfMoves := 0
 	for _, g := range games {
-		halfMoves += len(g.Moves())
+		halfMoves += len(g.Moves)
 	}
 	fmt.Fprintf(out, "parsed: %d game(s), %d half-moves, all legal\n", len(games), halfMoves)
 	if value, err := codec.Decode(string(input)); err != nil {
@@ -125,30 +167,73 @@ func check(in string, out io.Writer) error {
 	return nil
 }
 
-func backup(data, dest string) error {
-	// Opening would create an empty index and hide a mistyped directory.
+// existing opens the index of a server that has run before. It must not create
+// an empty one and so hide a mistyped folder.
+func existing(data string) (*server.Store, error) {
 	if _, err := os.Stat(filepath.Join(data, "index.db")); err != nil {
-		return err
+		return nil, err
 	}
-	store, err := server.Open(data, lichessURL)
-	if err != nil {
-		return err
-	}
-	defer store.Close()
-	return store.Backup(dest)
+	return server.OpenIndex(data)
 }
 
-func serve(data, addr, lichess string) error {
-	if !server.IsLoopback(addr) {
-		return fmt.Errorf("%s is not a localhost address: there is no login, so only this computer may connect", addr)
+// config reads the settings from the environment.
+func config(data string, hosted bool) (server.Config, error) {
+	c := server.Config{Dir: data, LichessURL: "https://lichess.org", Limits: server.DefaultLimits, S3: server.S3Config{
+		Endpoint: os.Getenv("CHESSDB_S3_ENDPOINT"), Region: os.Getenv("CHESSDB_S3_REGION"), Bucket: os.Getenv("CHESSDB_S3_BUCKET"),
+		KeyID: os.Getenv("CHESSDB_S3_KEY_ID"), Secret: os.Getenv("CHESSDB_S3_SECRET"),
+	}}
+	if url := os.Getenv("CHESSDB_LICHESS_URL"); url != "" {
+		c.LichessURL = url
+	}
+	for name, limit := range map[string]*int{
+		"CHESSDB_GAMES_PER_USER": &c.Limits.UserGames, "CHESSDB_GAMES_PER_SERVER": &c.Limits.ServerGames,
+		"CHESSDB_STORAGES": &c.Limits.Storages, "CHESSDB_REQUESTS": &c.Limits.Requests,
+	} {
+		if text := os.Getenv(name); text != "" {
+			n, err := strconv.Atoi(text)
+			if err != nil {
+				return c, fmt.Errorf("%s must be a number", name)
+			}
+			*limit = n
+		}
+	}
+	if text := os.Getenv("CHESSDB_ACCOUNT_BYTES"); text != "" {
+		n, err := strconv.ParseInt(text, 10, 64)
+		if err != nil {
+			return c, errors.New("CHESSDB_ACCOUNT_BYTES must be a number")
+		}
+		c.Limits.AccountBytes = n
+	}
+	// A big file leaves a fifth of the day's games for everything else.
+	c.Limits.BigGames = c.Limits.UserGames * 4 / 5
+	if hosted {
+		c.PublicURL, c.Secret = os.Getenv("CHESSDB_PUBLIC_URL"), os.Getenv("CHESSDB_SECRET")
+		c.Allow = strings.FieldsFunc(os.Getenv("CHESSDB_ALLOW"), func(r rune) bool { return r == ',' || r == ' ' })
+		if c.PublicURL == "" {
+			return c, errors.New("hosted mode needs CHESSDB_PUBLIC_URL, CHESSDB_SECRET and CHESSDB_ALLOW, see docs/hosting.md")
+		}
+	}
+	return c, nil
+}
+
+func serve(data, addr string, hosted, browser bool) error {
+	if !hosted && !server.IsLoopback(addr) {
+		return fmt.Errorf("%s is not a localhost address: without -hosted there is no sign-in, so only this computer may connect", addr)
+	}
+	c, err := config(data, hosted)
+	if err != nil {
+		return err
 	}
 	// Listen first, so a second server cannot upgrade an index still in use.
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
+		if browser && running(addr) {
+			return openBrowser("http://" + addr)
+		}
 		return err
 	}
 	defer listener.Close()
-	store, err := server.Open(data, lichess)
+	store, err := server.Open(c)
 	if err != nil {
 		return err
 	}
@@ -158,9 +243,15 @@ func serve(data, addr, lichess string) error {
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       time.Minute,
 		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    16 << 10,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	worker := make(chan struct{})
+	go func() {
+		defer close(worker)
+		store.Work(ctx)
+	}()
 	done := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
@@ -169,9 +260,38 @@ func serve(data, addr, lichess string) error {
 		done <- srv.Shutdown(timeout)
 	}()
 	log.Printf("listening on http://%s", listener.Addr())
-	err = srv.Serve(listener)
-	if !errors.Is(err, http.ErrServerClosed) {
-		return err
+	if browser {
+		if err := openBrowser("http://" + addr); err != nil {
+			log.Printf("open http://%s in your browser", addr)
+		}
 	}
-	return <-done
+	err = srv.Serve(listener)
+	stop()
+	if errors.Is(err, http.ErrServerClosed) {
+		err = <-done
+	}
+	<-worker
+	return err
+}
+
+// running reports whether a Chess-DB server already has this address.
+func running(addr string) bool {
+	client := http.Client{Timeout: 2 * time.Second}
+	res, err := client.Get("http://" + addr + "/v1/me")
+	if err != nil {
+		return false
+	}
+	defer res.Body.Close()
+	var me map[string]any
+	return json.NewDecoder(res.Body).Decode(&me) == nil && me["hosted"] == false
+}
+
+func openBrowser(url string) error {
+	switch runtime.GOOS {
+	case "windows":
+		return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+	case "darwin":
+		return exec.Command("open", url).Start()
+	}
+	return exec.Command("xdg-open", url).Start()
 }

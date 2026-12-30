@@ -3,24 +3,16 @@ package codec
 import (
 	"bytes"
 	"compress/flate"
-	"encoding/binary"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"hash/crc32"
 	"math/rand"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
-
-	"github.com/corentings/chess/v2"
 )
-
-func mustEncode(t testing.TB, data []byte) []string {
-	t.Helper()
-	games, err := Encode(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return games
-}
 
 func random(seed int64, n int) []byte {
 	b := make([]byte, n)
@@ -29,78 +21,30 @@ func random(seed int64, n int) []byte {
 }
 
 func TestOpeningMoves(t *testing.T) {
-	list, k := candidates(chess.StartingPosition())
-	if len(list) != 20 || k != 4 || list[3].uci != "b1c3" {
-		t.Fatalf("got %d moves, %d bits, index 3 = %s", len(list), k, list[3].uci)
-	}
-	for i := range 16 {
-		g := chess.NewGame()
-		if err := g.Move(&list[i].move, nil); err != nil {
-			t.Fatal(err)
-		}
-		parsed, err := Parse(g.String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		uci := parsed[0].Moves()[0].String()
-		if uci != list[i].uci {
-			t.Fatalf("value %d: played %s, parsed %s", i, list[i].uci, uci)
-		}
+	g := newGame()
+	if g.total != 20 || carries(g.total) != 4 || g.pick(3).uci() != "b1c3" {
+		t.Fatalf("got %d moves, index 3 = %s", g.total, g.pick(3).uci())
 	}
 	// Indices 16 to 19 are legal chess but carry no value.
-	if _, err := Decode("1. " + list[16].uci[2:] + " *"); err == nil || !strings.Contains(err.Error(), "carries no valid data") {
+	if _, err := Decode("1. " + g.pick(16).uci()[2:] + " *"); err == nil || !strings.Contains(err.Error(), "carries no valid data") {
 		t.Fatalf("index 16: %v", err)
-	}
-}
-
-func TestKnownPositions(t *testing.T) {
-	for _, tc := range []struct {
-		name, fen string
-		bits      int
-		want      []string
-	}{
-		{"forced", "7k/8/8/8/8/8/1q6/K7 w - - 0 1", 0, []string{"a1b2"}},
-		{"castling", "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", 4, []string{"e1c1", "e1g1"}},
-		{"en passant", "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2", 2, []string{"e5d6"}},
-		{"promotion", "7k/P7/8/8/8/8/8/K7 w - - 0 1", 2, []string{"a7a8b", "a7a8n", "a7a8q", "a7a8r"}},
-	} {
-		option, err := chess.FEN(tc.fen)
-		if err != nil {
-			t.Fatal(err)
-		}
-		list, k := candidates(chess.NewGame(option).Position())
-		if k != tc.bits {
-			t.Errorf("%s: %d legal moves carry %d bits, want %d", tc.name, len(list), k, tc.bits)
-		}
-		found := []string{}
-		for i, c := range list {
-			if i > 0 && list[i-1].uci >= c.uci {
-				t.Errorf("%s: moves out of order", tc.name)
-			}
-			for _, w := range tc.want {
-				if w == c.uci {
-					found = append(found, c.uci)
-				}
-			}
-		}
-		if strings.Join(found, " ") != strings.Join(tc.want, " ") {
-			t.Errorf("%s: found %v, want %v", tc.name, found, tc.want)
-		}
 	}
 }
 
 // special reports which special moves a value's games contain.
 func special(t *testing.T, pgn string) (castle, enPassant, promotion bool) {
-	games, err := Parse(pgn)
+	games, err := Split(pgn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, g := range games {
-		for _, m := range g.Moves() {
-			castle = castle || m.HasTag(chess.KingSideCastle) || m.HasTag(chess.QueenSideCastle)
-			enPassant = enPassant || m.HasTag(chess.EnPassant)
-			promotion = promotion || m.Promo() != chess.NoPieceType
-		}
+	for _, one := range games {
+		one.replay(func(g *game, m move) error {
+			piece := g.pieceAt(g.side(), m.from)
+			castle = castle || piece == king && (m.to-m.from == 16 || m.from-m.to == 16)
+			enPassant = enPassant || piece == pawn && m.to == square(g.ep)
+			promotion = promotion || m.promo >= 0
+			return nil
+		})
 	}
 	return
 }
@@ -115,12 +59,12 @@ func TestRoundTrip(t *testing.T) {
 		inputs = append(inputs, random(int64(n), n))
 	}
 	for _, in := range inputs {
-		out, err := Decode(Join(mustEncode(t, in)))
+		out, err := Decode(Join(Encode(in)))
 		if err != nil || !bytes.Equal(in, out) {
 			t.Fatalf("%d bytes: %v", len(in), err)
 		}
 	}
-	if c, e, p := special(t, Join(mustEncode(t, random(0, 4000)))); !c || !e || !p {
+	if c, e, p := special(t, Join(Encode(random(0, 4000)))); !c || !e || !p {
 		t.Errorf("sample misses special moves: castling %v, en passant %v, promotion %v", c, e, p)
 	}
 }
@@ -128,14 +72,12 @@ func TestRoundTrip(t *testing.T) {
 func TestEarlyEndAndMidByteBoundary(t *testing.T) {
 	type span struct{ start, moves int }
 	var games []span
-	_, err := read(Join(mustEncode(t, random(0, 4000))), func(game, offset int, _ *chess.Game, _ candidate, _ int, _ string) {
-		if game > len(games) {
-			games = append(games, span{offset, 0})
-		}
-		games[game-1].moves++
-	})
+	traces, err := Trace(Join(Encode(random(0, 4000))), nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, g := range traces {
+		games = append(games, span{g.BitOffset, len(g.Moves)})
 	}
 	early, midByte := false, false
 	for i, g := range games {
@@ -149,7 +91,7 @@ func TestEarlyEndAndMidByteBoundary(t *testing.T) {
 
 func TestMovesAloneSuffice(t *testing.T) {
 	data := random(3, 700)
-	pgn := Join(mustEncode(t, data))
+	pgn := Join(Encode(data))
 	changed := strings.ReplaceAll(pgn, `[White "?"]`, `[White "Someone \"Else\""]`)
 	changed = regexp.MustCompile(`(\d+\. \S+)`).ReplaceAllString(changed, "$1 {[%clk 0:09:58]} ")
 	changed = regexp.MustCompile(`(\d+)\. (\S+)`).ReplaceAllString(changed, "\r\n$1.  $2")
@@ -164,11 +106,11 @@ func TestMovesAloneSuffice(t *testing.T) {
 }
 
 func TestRejectsDamage(t *testing.T) {
-	games := mustEncode(t, random(5, 900))
+	games := Encode(random(5, 900))
 	if len(games) < 4 {
 		t.Fatalf("need several games, got %d", len(games))
 	}
-	small := mustEncode(t, []byte("abc"))[0]
+	small := Encode([]byte("abc"))[0]
 	last := strings.LastIndex(small, " ")
 	swap := append([]string{games[1], games[0]}, games[2:]...)
 	swapLater := append([]string{games[0], games[2], games[1]}, games[3:]...)
@@ -224,7 +166,7 @@ func TestChessComFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(games[0].Moves()); n != 7 {
+	if n := len(games[0].Moves); n != 7 {
 		t.Fatalf("got %d moves", n)
 	}
 }
@@ -241,6 +183,28 @@ func TestReadsValuesFromBeforeCompression(t *testing.T) {
 	}
 }
 
+// The checksum and the files in testdata come from the version that used the
+// chess library, so games stored back then stay readable.
+func TestSameGamesAsBefore(t *testing.T) {
+	sum := sha256.Sum256([]byte(Join(Encode(random(1, 64<<10)))))
+	if got := hex.EncodeToString(sum[:]); got != "9b25dc25ae2d2d876ed23e3b2214417331fb5500a74a287286d0f8e01792544c" {
+		t.Errorf("64 KiB of random bytes become other games than before: %s", got)
+	}
+	var want strings.Builder
+	for i := range 10 {
+		fmt.Fprintf(&want, "row %d, some text value %d\n", i+1, i+1)
+	}
+	for file, key := range map[string][]byte{"compressed.pgn": nil, "encrypted.pgn": random(7, KeySize)} {
+		pgn, err := os.ReadFile("testdata/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := DecodeWithKey(string(pgn), key); err != nil || string(got) != want.String() {
+			t.Errorf("%s: %q, %v", file, got, err)
+		}
+	}
+}
+
 func TestCompressesOnlyWhenSmaller(t *testing.T) {
 	for name, c := range map[string]struct {
 		value      []byte
@@ -253,9 +217,56 @@ func TestCompressesOnlyWhenSmaller(t *testing.T) {
 		"over the cap":   {make([]byte, MaxCompressed+1), false},
 	} {
 		p := Pack(c.value)
-		if p.compressed() != c.compressed || p.Size() > len(c.value) {
-			t.Errorf("%s: compressed %v, %d of %d bytes", name, p.compressed(), p.Size(), len(c.value))
+		compressed := string(p.data[:4]) == magicDeflate
+		if compressed != c.compressed || p.Size() > len(c.value) {
+			t.Errorf("%s: compressed %v, %d of %d bytes", name, compressed, p.Size(), len(c.value))
 		}
+	}
+}
+
+func TestEncryption(t *testing.T) {
+	key, other := random(7, KeySize), random(8, KeySize)
+	for name, value := range map[string][]byte{
+		"empty": {}, "tiny": []byte("hello"), "binary": random(2, 500), "text": bytes.Repeat([]byte("some text, "), 50),
+	} {
+		p, err := Seal(value, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if limit := Pack(value).Size() + 29; p.Size() != limit {
+			t.Errorf("%s: %d bytes, want %d", name, p.Size(), limit)
+		}
+		if again, _ := Seal(value, key); bytes.Equal(again.data, p.data) {
+			t.Errorf("%s: nonce used twice", name)
+		}
+		games := p.Games("")
+		pgn := Join(games)
+		if back, err := DecodeWithKey(pgn, key); err != nil || !bytes.Equal(back, value) {
+			t.Errorf("%s: %q, %v", name, back, err)
+		}
+		if traces, err := Trace(pgn, key); err != nil || len(traces) != len(games) {
+			t.Errorf("%s: %d games traced, %v", name, len(traces), err)
+		}
+		if back, err := Decode(pgn); err != ErrEncrypted || back != nil {
+			t.Errorf("%s without a key: %q, %v", name, back, err)
+		}
+		if back, err := DecodeWithKey(pgn, other); err != ErrWrongKey || back != nil {
+			t.Errorf("%s with another key: %q, %v", name, back, err)
+		}
+		// Changed bytes behind a corrected checksum reach the authentication.
+		for _, i := range []int{0, 12, p.Size() - 1} {
+			stored := bytes.Clone(p.data[headerSize:])
+			stored[i] ^= 1
+			if back, err := pack(magicSealed, stored, crc32.ChecksumIEEE(stored)).Value(key); err != ErrWrongKey || back != nil {
+				t.Errorf("%s with byte %d changed: %q, %v", name, i, back, err)
+			}
+		}
+	}
+	if _, err := Seal(nil, key[:16]); err == nil {
+		t.Error("accepted a short key")
+	}
+	if _, err := pack(magicSealed, nil, 0).Value(key); err != ErrWrongKey {
+		t.Errorf("no content: %v", err)
 	}
 }
 
@@ -267,17 +278,11 @@ func TestRejectsBadCompression(t *testing.T) {
 		w.Close()
 		return b.Bytes()
 	}
-	pack := func(stored []byte, original int) string {
-		data := binary.BigEndian.AppendUint64([]byte(magicDeflate), uint64(len(stored)))
-		data = binary.BigEndian.AppendUint32(data, crc32.ChecksumIEEE(make([]byte, original)))
-		games, err := Packed{append(data, stored...)}.Games()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return Join(games)
+	games := func(stored []byte, original int) string {
+		return Join(pack(magicDeflate, stored, crc32.ChecksumIEEE(make([]byte, original))).Games(""))
 	}
 	good := deflate(500)
-	if v, err := Decode(pack(good, 500)); err != nil || len(v) != 500 {
+	if v, err := Decode(games(good, 500)); err != nil || len(v) != 500 {
 		t.Fatalf("control: %d bytes, %v", len(v), err)
 	}
 	flipped := bytes.Clone(good)
@@ -285,18 +290,18 @@ func TestRejectsBadCompression(t *testing.T) {
 	for name, c := range map[string]struct {
 		pgn, want string
 	}{
-		"bomb":      {pack(deflate(20*MaxCompressed), 20*MaxCompressed), "expands to more"},
-		"one over":  {pack(deflate(MaxCompressed+1), MaxCompressed+1), "expands to more"},
-		"wrong sum": {pack(good, 501), "checksum"},
-		"flipped":   {pack(flipped, 500), ""},
-		"cut":       {pack(good[:len(good)-2], 500), "decompress"},
-		"trailing":  {pack(append(bytes.Clone(good), 1), 500), "extra bytes"},
-		"empty":     {pack(nil, 0), "decompress"},
+		"bomb":      {games(deflate(20*MaxCompressed), 20*MaxCompressed), "expands to more"},
+		"one over":  {games(deflate(MaxCompressed+1), MaxCompressed+1), "expands to more"},
+		"wrong sum": {games(good, 501), "checksum"},
+		"flipped":   {games(flipped, 500), ""},
+		"cut":       {games(good[:len(good)-2], 500), "decompress"},
+		"trailing":  {games(append(bytes.Clone(good), 1), 500), "extra bytes"},
+		"empty":     {games(nil, 0), "decompress"},
 	} {
 		if v, err := Decode(c.pgn); err == nil || v != nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %d bytes, %v", name, len(v), err)
 		}
-		if _, err := Trace(c.pgn, 1); err == nil {
+		if _, err := Trace(c.pgn, nil); err == nil {
 			t.Errorf("%s: trace accepted", name)
 		}
 	}
@@ -305,17 +310,39 @@ func TestRejectsBadCompression(t *testing.T) {
 func FuzzRoundTrip(f *testing.F) {
 	f.Add([]byte("seed"))
 	f.Fuzz(func(t *testing.T, in []byte) {
-		out, err := Decode(Join(mustEncode(t, in)))
+		out, err := Decode(Join(Encode(in)))
 		if err != nil || !bytes.Equal(in, out) {
 			t.Fatal(err)
 		}
 	})
 }
 
-func Benchmark64KiB(b *testing.B) {
+func BenchmarkEncode64KiB(b *testing.B) {
 	data := random(1, 64<<10)
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := Decode(Join(mustEncode(b, data))); err != nil {
+		Encode(data)
+	}
+}
+
+func BenchmarkDecode64KiB(b *testing.B) {
+	data := random(1, 64<<10)
+	pgn := Join(Encode(data))
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := Decode(pgn); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkSealText64KiB(b *testing.B) {
+	text, key := []byte(strings.Repeat("name,city,42\n", 5041)), random(7, KeySize)
+	b.SetBytes(int64(len(text)))
+	for b.Loop() {
+		if _, err := Seal(text, key); err != nil {
 			b.Fatal(err)
 		}
 	}

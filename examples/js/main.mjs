@@ -1,14 +1,13 @@
-// Stores JSON under user:123, reads it back, and compares it.
-import assert from 'node:assert/strict';
+// An example: a note in the database and one as a file. Create an API key on
+// the API page of an open storage, and set CHESSDB_API_KEY to it.
 import { Client } from '../../sdk/js/chessdb.mjs';
 
-const { CHESSDB_URL = 'http://127.0.0.1:8347' } = process.env;
-const db = new Client(CHESSDB_URL);
+const db = new Client(process.env.CHESSDB_URL ?? 'http://127.0.0.1:8347', process.env.CHESSDB_API_KEY);
 
-const want = JSON.stringify({ name: 'Ada', client: 'js' });
-await db.put('user:123', want, 'application/json');
-const { value, contentType } = await db.get('user:123');
-const got = new TextDecoder().decode(value);
-assert.equal(got, want);
-assert.equal(contentType, 'application/json');
-console.log(`user:123 = ${got}`);
+const written = await db.sql(`CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, text TEXT); INSERT INTO notes (text) VALUES ('Hello')`);
+console.log(`stored in ${written.games} chess games`);
+const { results } = await db.sql('SELECT id, text FROM notes WHERE text = ?', ['Hello']);
+console.log(results[0].rows);
+
+await db.put('notes/hello.txt', 'Hello', 'text/plain');
+console.log(new TextDecoder().decode(await db.get('notes/hello.txt')));

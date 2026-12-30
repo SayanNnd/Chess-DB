@@ -10,10 +10,7 @@ import (
 )
 
 func TestCheck(t *testing.T) {
-	encoded, err := codec.Encode([]byte("hi"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	encoded := codec.Encode([]byte("hi"))
 	for _, tc := range []struct{ pgn, want string }{
 		{"[Event \"Live Chess\"]\n[Site \"Chess.com\"]\n\n1. e4 {[%clk 0:09:59.9]} 1... e5 {[%clk 0:09:58]} 2. Nf3 {[%clk 0:09:57]} 1-0\n",
 			"parsed: 1 game(s), 3 half-moves, all legal\nChess-DB value: no ("},

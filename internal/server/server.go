@@ -1,292 +1,166 @@
 package server
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/SayanNnd/Chess-DB/codec"
-)
-
-const (
-	// MaxValueBytes bounds a value before compression. The web UI repeats it.
-	MaxValueBytes = codec.MaxCompressed
-	// MaxStoredBytes bounds a local value after compression. shortcut: encoding
-	// costs about 25 microseconds per half-move, so raise this only with a
-	// faster move generator.
-	MaxStoredBytes = 64 << 10
 )
 
 //go:embed web
 var webFiles embed.FS
 
-var validKey = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+const (
+	callbackPath = "/lichess/callback"
+	maxJSON      = 1 << 20
+)
 
-type handler struct{ store *Store }
+type handler struct {
+	*Store
+	origin string // of the public URL, or empty when local
+	host   string
+}
 
-// NewHandler serves the HTTP API and the web UI. There is no login, so it must
-// listen on a loopback address only.
-func NewHandler(store *Store) http.Handler {
-	h := handler{store}
+type (
+	// asUser handles a request of the dashboard.
+	asUser func(w http.ResponseWriter, r *http.Request, a account) error
+	// inStorage handles a request about one storage, of the dashboard or a program.
+	inStorage func(w http.ResponseWriter, r *http.Request, a account, id string) error
+)
+
+// NewHandler serves the dashboard, its API under /v1/ and the API for programs
+// under /api/v1/.
+func NewHandler(s *Store) http.Handler {
+	h := handler{Store: s}
+	if s.hosted() {
+		u, _ := url.Parse(s.publicURL) // checked at the start
+		h.origin, h.host = u.Scheme+"://"+u.Host, u.Host
+	}
 	web, err := fs.Sub(webFiles, "web")
 	if err != nil {
 		panic(err)
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(web))
-	mux.HandleFunc("GET /v1/keys", h.list)
-	mux.HandleFunc("GET /v1/lichess", h.lichessStatus)
-	mux.HandleFunc("POST /v1/lichess", h.lichessConnect)
-	mux.HandleFunc("DELETE /v1/lichess", h.lichessDisconnect)
-	mux.HandleFunc("GET "+callbackPath, h.lichessCallback)
-	mux.HandleFunc("PUT /v1/keys/{key}", h.keyed(h.put))
-	mux.HandleFunc("GET /v1/keys/{key}", h.keyed(h.get))
-	mux.HandleFunc("DELETE /v1/keys/{key}", h.keyed(h.delete))
-	mux.HandleFunc("GET /v1/keys/{key}/games/{n}", h.keyed(h.game))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.db.PingContext(r.Context()); err != nil {
+			fail(w, err)
+			return
+		}
+		reply(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("GET /v1/me", h.me)
+	mux.HandleFunc("POST /v1/login", h.login)
+	mux.HandleFunc("GET "+callbackPath, h.callback)
+
+	user := func(pattern string, next asUser) { mux.HandleFunc(pattern, h.user(next)) }
+	user("POST /v1/logout", h.logout)
+	user("POST /v1/accept", h.accept)
+	user("PUT /v1/budget", h.budget)
+	user("DELETE /v1/account", h.removeAccount)
+	user("GET /v1/old", h.old)
+	user("GET /v1/old/{value}", h.oldGet)
+	user("GET /v1/old/{value}/games", h.oldGames)
+	user("POST /v1/jobs/{job}/{action}", h.job)
+	user("POST /v1/storages", h.create)
+	user("POST /v1/open", h.openAny)
+
+	in := func(pattern string, next inStorage) {
+		method, path, _ := strings.Cut(pattern, " ")
+		user(method+" /v1/storages/{storage}"+path, func(w http.ResponseWriter, r *http.Request, a account) error {
+			return next(w, r, a, r.PathValue("storage"))
+		})
+	}
+	in("POST /lock", h.lockOne)
+	in("DELETE ", h.remove)
+	in("GET ", h.overview)
+	in("POST /apikey", h.newAPIKey)
+	in("DELETE /apikey", h.revokeAPIKey)
+	in("GET /history", h.history)
+	in("POST /restore", h.restoreCommit)
+	in("GET /blocks", h.listBlocks)
+	in("GET /blocks/{block}", h.showBlock)
+
+	// Programs reach these too, with an API key.
+	both := func(pattern string, next inStorage) {
+		in(pattern, next)
+		method, path, _ := strings.Cut(pattern, " ")
+		mux.HandleFunc(method+" /api/v1"+path, h.program(next))
+	}
+	both("POST /sql", h.sql)
+	both("GET /tables", h.listTables)
+	both("GET /export", h.export)
+	both("GET /files", h.list)
+	both("PUT /files/{name...}", h.put)
+	both("GET /files/{name...}", h.get)
+	both("DELETE /files/{name...}", h.deleteOne)
+	return h.guard(mux)
+}
+
+// guard keeps other websites out.
+func (h handler) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		// Any website can point its own name at 127.0.0.1 (DNS rebinding).
-		if !isLoopbackHost(hostname(r.Host)) {
-			fail(w, http.StatusForbidden, "open this server as localhost or 127.0.0.1")
+		if r.URL.Path == "/healthz" { // the host may ask by another name
+			next.ServeHTTP(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v1/") {
-			w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox")
-			w.Header().Set("Cache-Control", "no-store")
-			if !sameOrigin(r) {
-				fail(w, http.StatusForbidden, "requests from other websites are not allowed")
+		if h.hosted() {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+			if r.Host != h.host {
+				fail(w, &Error{Status: http.StatusForbidden, Message: "open this server by its public address"})
 				return
 			}
-			// ServeMux would redirect keys such as ".." instead of rejecting them.
+		} else if !isLoopbackHost(hostname(r.Host)) {
+			// Any website can point its own name at 127.0.0.1 (DNS rebinding).
+			fail(w, &Error{Status: http.StatusForbidden, Message: "open this server as localhost or 127.0.0.1"})
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox")
+			w.Header().Set("Cache-Control", "no-store")
+			if !h.sameOrigin(r) {
+				fail(w, &Error{Status: http.StatusForbidden, Message: "requests from other websites are not allowed"})
+				return
+			}
+			// ServeMux would redirect names such as ".." instead of refusing them.
 			if path.Clean(r.URL.Path) != r.URL.Path {
-				fail(w, http.StatusBadRequest, "malformed key")
+				fail(w, &Error{Status: http.StatusBadRequest, Message: "malformed path"})
 				return
 			}
 		} else {
-			w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+			w.Header().Set("Cache-Control", "no-cache")
 		}
-		mux.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
 	})
 }
 
-func reply(w http.ResponseWriter, status int, body any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(body)
-}
-
-func fail(w http.ResponseWriter, status int, message string) {
-	reply(w, status, map[string]string{"error": message})
-}
-
-func (h handler) keyed(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		key := r.PathValue("key")
-		if !validKey.MatchString(key) {
-			fail(w, http.StatusBadRequest, "key must match [A-Za-z0-9._:-]{1,128} and not be . or ..")
-			return
-		}
-		next(w, r, key)
-	}
-}
-
-func internal(w http.ResponseWriter, action string, err error) {
-	log.Printf("%s: %v", action, err)
-	if !explained(w, err) {
-		fail(w, http.StatusInternalServerError, "internal error")
-	}
-}
-
-// explained answers with an error that is meant for the client.
-func explained(w http.ResponseWriter, err error) bool {
-	var e *Error
-	if !errors.As(err, &e) {
-		return false
-	}
-	if e == errRateLimited {
-		w.Header().Set("Retry-After", "60")
-	}
-	fail(w, e.Status, e.Message)
-	return true
-}
-
-func readFailed(w http.ResponseWriter, err error) {
-	if errors.Is(err, ErrNotFound) {
-		fail(w, http.StatusNotFound, "not found")
-		return
-	}
-	if explained(w, err) {
-		return
-	}
-	log.Printf("read value: %v", err)
-	fail(w, http.StatusInternalServerError, "stored games are missing or corrupt")
-}
-
-func (h handler) put(w http.ResponseWriter, r *http.Request, key string) {
-	target := r.URL.Query().Get("store")
-	if target == "" {
-		target = "local"
-		if _, err := h.store.lichess.account(); !errors.Is(err, errNotConnected) {
-			target = "lichess"
-		}
-	}
-	if target != "local" && target != "lichess" {
-		fail(w, http.StatusBadRequest, "store must be local or lichess")
-		return
-	}
-	value, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxValueBytes))
-	if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
-		fail(w, http.StatusRequestEntityTooLarge, "value exceeds "+strconv.Itoa(MaxValueBytes)+" bytes")
-		return
-	}
-	if err != nil {
-		fail(w, http.StatusBadRequest, "could not read the request body")
-		return
-	}
-	contentType := r.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	created, err := h.store.Put(r.Context(), key, contentType, value, target == "lichess")
-	if err != nil {
-		internal(w, "store value", err)
-		return
-	}
-	if created {
-		w.WriteHeader(http.StatusCreated)
-	} else {
-		w.WriteHeader(http.StatusNoContent)
-	}
-}
-
-func (h handler) get(w http.ResponseWriter, r *http.Request, key string) {
-	value, contentType, err := h.store.Get(r.Context(), key)
-	if err != nil {
-		readFailed(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Length", strconv.Itoa(len(value)))
-	w.Write(value)
-}
-
-func (h handler) delete(w http.ResponseWriter, r *http.Request, key string) {
-	if err := h.store.Delete(r.Context(), key); err != nil {
-		internal(w, "delete value", err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h handler) list(w http.ResponseWriter, r *http.Request) {
-	entries, err := h.store.List(r.Context())
-	if err != nil {
-		internal(w, "list keys", err)
-		return
-	}
-	reply(w, http.StatusOK, map[string]any{"keys": entries})
-}
-
-func (h handler) game(w http.ResponseWriter, r *http.Request, key string) {
-	n, err := strconv.Atoi(r.PathValue("n"))
-	if err != nil {
-		fail(w, http.StatusBadRequest, "game must be a number")
-		return
-	}
-	trace, err := h.store.Game(r.Context(), key, n)
-	if err != nil {
-		readFailed(w, err)
-		return
-	}
-	reply(w, http.StatusOK, struct {
-		Key        string       `json:"key"`
-		Game       int          `json:"game"`
-		Games      int          `json:"games"`
-		BitOffset  int          `json:"bitOffset"`
-		Result     string       `json:"result"`
-		PGN        string       `json:"pgn"`
-		Moves      []codec.Move `json:"moves"`
-		Compressed bool         `json:"compressed"`
-		Stored     int          `json:"stored"`
-	}{key, n, trace.Games, trace.BitOffset, trace.Result, trace.PGN, trace.Moves, trace.Compressed, trace.Stored})
-}
-
-const callbackPath = "/lichess/callback"
-
-func (h handler) lichessStatus(w http.ResponseWriter, r *http.Request) {
-	a, err := h.store.lichess.account()
-	if err != nil && !errors.Is(err, errNotConnected) {
-		internal(w, "read Lichess account", err)
-		return
-	}
-	reply(w, http.StatusOK, map[string]any{"connected": err == nil, "user": a.User, "maxBytes": MaxLichessBytes})
-}
-
-func (h handler) lichessConnect(w http.ResponseWriter, r *http.Request) {
-	state, link := h.store.lichess.startLogin("http://" + r.Host + callbackPath)
-	// The cookie ties the login to this browser, so a forwarded link cannot
-	// attach someone else's Lichess account.
-	http.SetCookie(w, &http.Cookie{Name: "lichess_state", Value: state, Path: callbackPath, MaxAge: 600,
-		HttpOnly: true, SameSite: http.SameSiteLaxMode})
-	reply(w, http.StatusOK, map[string]string{"url": link})
-}
-
-func (h handler) lichessDisconnect(w http.ResponseWriter, r *http.Request) {
-	if err := h.store.lichess.disconnect(r.Context()); err != nil {
-		internal(w, "disconnect Lichess", err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h handler) lichessCallback(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	http.SetCookie(w, &http.Cookie{Name: "lichess_state", Path: callbackPath, MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode})
-	query := r.URL.Query()
-	state := query.Get("state")
-	cookie, err := r.Cookie("lichess_state")
-	if err != nil || state == "" || cookie.Value != state {
-		w.WriteHeader(http.StatusBadRequest)
-		io.WriteString(w, "This login does not match the one you started. Go back to Chess-DB and connect again.\n")
-		return
-	}
-	login, ok := h.store.lichess.takeLogin(state)
-	if !ok {
-		w.WriteHeader(http.StatusBadRequest)
-		io.WriteString(w, "This login has expired. Go back to Chess-DB and connect again.\n")
-		return
-	}
-	if query.Get("code") == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		io.WriteString(w, "Lichess was not connected. You can close this tab.\n")
-		return
-	}
-	if err := h.store.lichess.finishLogin(r.Context(), login, query.Get("code")); err != nil {
-		log.Printf("connect Lichess: %v", err)
-		w.WriteHeader(http.StatusBadGateway)
-		io.WriteString(w, "Lichess did not complete the login. Go back to Chess-DB and connect again.\n")
-		return
-	}
-	io.WriteString(w, "Lichess is connected. You can close this tab and return to Chess-DB.\n")
-}
-
-// sameOrigin rejects requests that a browser sends for another website, or for
+// sameOrigin refuses requests that a browser sends for another website, or for
 // another app on a different localhost port. Other programs send neither header.
-func sameOrigin(r *http.Request) bool {
+func (h handler) sameOrigin(r *http.Request) bool {
+	origin := h.origin
+	if origin == "" {
+		origin = "http://" + r.Host
+	}
 	site, origins := r.Header.Get("Sec-Fetch-Site"), r.Header.Values("Origin")
 	return (site == "" || site == "same-origin" || site == "none") &&
-		(len(origins) == 0 || len(origins) == 1 && origins[0] == "http://"+r.Host)
+		(len(origins) == 0 || len(origins) == 1 && origins[0] == origin)
 }
 
 func hostname(hostport string) string {
@@ -305,4 +179,555 @@ func isLoopbackHost(host string) bool {
 func IsLoopback(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	return err == nil && isLoopbackHost(host)
+}
+
+// ---- Answers ----
+
+func reply(w http.ResponseWriter, status int, body any) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(body)
+	return nil
+}
+
+func done(w http.ResponseWriter) error {
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func fail(w http.ResponseWriter, err error) {
+	var e *Error
+	switch {
+	case errors.As(err, &e):
+		if e.Status == http.StatusBadGateway {
+			log.Printf("Lichess: %v", err)
+		}
+	case errors.Is(err, context.Canceled):
+		e = &Error{Status: 499, Message: "the client went away"}
+	case errors.Is(err, context.DeadlineExceeded):
+		e = &Error{Status: http.StatusGatewayTimeout, Message: "this took too long"}
+	default:
+		log.Printf("error: %v", err)
+		e = &Error{Status: http.StatusInternalServerError, Message: "internal error"}
+	}
+	body := map[string]any{"error": e.Message}
+	at := e.RetryAt
+	if e == errRateLimited {
+		at = time.Now().Add(rateLimitPause)
+	}
+	if !at.IsZero() {
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(time.Until(at).Seconds())+1)))
+		body["retryAt"] = at.UTC().Format(time.RFC3339)
+	}
+	reply(w, e.Status, body)
+}
+
+func (h handler) body(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
+		return nil, &Error{Status: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("this is larger than the limit of %d bytes. This is a small project on a free service, so please keep files small", limit)}
+	}
+	if err != nil {
+		return nil, &Error{Status: http.StatusBadRequest, Message: "the upload was not complete"}
+	}
+	return data, nil
+}
+
+func (h handler) json(w http.ResponseWriter, r *http.Request, into any) error {
+	data, err := h.body(w, r, maxJSON)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, into); err != nil {
+		return &Error{Status: http.StatusBadRequest, Message: "malformed JSON: " + err.Error()}
+	}
+	return nil
+}
+
+// ---- Who is asking ----
+
+func (h handler) cookie() string {
+	if h.hosted() {
+		return "__Host-session"
+	}
+	return "session"
+}
+
+func (h handler) current(r *http.Request) (account, error) {
+	if !h.hosted() {
+		return h.localAccount(r.Context())
+	}
+	c, err := r.Cookie(h.cookie())
+	if err != nil {
+		return account{}, errSignIn
+	}
+	return h.session(r.Context(), c.Value)
+}
+
+func (h handler) user(next asUser) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		a, err := h.current(r)
+		if err == nil {
+			err = next(w, r, a)
+		}
+		if err != nil {
+			fail(w, err)
+		}
+	}
+}
+
+func (h handler) program(next inStorage) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			fail(w, &Error{Status: http.StatusUnauthorized, Message: "send an API key as Authorization: Bearer"})
+			return
+		}
+		a, id, err := h.apiKey(r.Context(), key)
+		if err == nil {
+			err = h.countRequest(a.ID, id)
+		}
+		if err == nil {
+			err = next(w, r, a, id)
+		}
+		if err != nil {
+			fail(w, err)
+		}
+	}
+}
+
+// ---- Account ----
+
+func (h handler) me(w http.ResponseWriter, r *http.Request) {
+	a, err := h.current(r)
+	paused, pauseErr := h.Paused()
+	if pauseErr != nil {
+		fail(w, pauseErr)
+		return
+	}
+	base := map[string]any{"hosted": h.hosted(), "connected": false, "paused": paused}
+	var e *Error
+	if errors.As(err, &e) && (e == errSignIn || e == errNotConnected || e == errClosed) {
+		reply(w, http.StatusOK, base)
+		return
+	}
+	if err == nil {
+		err = h.dashboard(r.Context(), a, base)
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	reply(w, http.StatusOK, base)
+}
+
+func (h handler) login(w http.ResponseWriter, r *http.Request) {
+	base := h.origin
+	if base == "" {
+		base = "http://" + r.Host
+	}
+	state, link, err := h.startLogin(base + callbackPath)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	// The cookie ties the login to this browser, so a forwarded link cannot
+	// sign anyone in to someone else's account.
+	http.SetCookie(w, &http.Cookie{Name: "lichess_state", Value: state, Path: callbackPath, MaxAge: int(loginTime.Seconds()),
+		HttpOnly: true, Secure: h.hosted(), SameSite: http.SameSiteLaxMode})
+	reply(w, http.StatusOK, map[string]string{"url": link})
+}
+
+func (h handler) callback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.SetCookie(w, &http.Cookie{Name: "lichess_state", Path: callbackPath, MaxAge: -1, HttpOnly: true, Secure: h.hosted(), SameSite: http.SameSiteLaxMode})
+	say := func(status int, text string) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(status)
+		fmt.Fprintf(w, "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>Chess-DB</title><link rel=stylesheet href=/style.css><main class=notice><h1>Chess-DB</h1><p>%s</p><p><a href=\"/\">Back to Chess-DB</a></p></main></html>", text)
+	}
+	state := r.URL.Query().Get("state")
+	cookie, err := r.Cookie("lichess_state")
+	if err != nil || state == "" || cookie.Value != state {
+		say(http.StatusBadRequest, "This sign-in does not match the one you started. Go back and start again.")
+		return
+	}
+	pending, ok := h.takeLogin(state)
+	if !ok {
+		say(http.StatusBadRequest, "This sign-in has expired. Go back and start again.")
+		return
+	}
+	code := r.URL.Query().Get("code")
+	if code == "" {
+		say(http.StatusBadRequest, "Lichess was not connected.")
+		return
+	}
+	h.mu.Lock()
+	err = h.perMinute("logins", maxLoginsPerMinute, "sign-ins")
+	h.mu.Unlock()
+	if err != nil { // anyone can come here, so this protects Lichess
+		say(http.StatusTooManyRequests, "Too many people are signing in right now. Go back and try again in a minute.")
+		return
+	}
+	id, err := h.finishLogin(r.Context(), pending, code)
+	if err == nil && h.hosted() {
+		var session string
+		if session, err = h.startSession(r.Context(), id); err == nil {
+			http.SetCookie(w, &http.Cookie{Name: h.cookie(), Value: session, Path: "/", MaxAge: int(sessionTime.Seconds()),
+				HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode})
+		}
+	}
+	if errors.Is(err, errClosed) {
+		say(http.StatusForbidden, "This server is for invited Lichess accounts only. Ask the person who runs it.")
+		return
+	}
+	if err != nil {
+		log.Printf("connect Lichess: %v", err)
+		say(http.StatusBadGateway, "Lichess did not complete the sign-in. Go back and try again.")
+		return
+	}
+	// Not a redirect: a browser would not send a strict cookie after coming from Lichess.
+	w.Header().Set("Refresh", "0; url=/")
+	say(http.StatusOK, "Lichess is connected.")
+}
+
+func (h handler) logout(w http.ResponseWriter, r *http.Request, a account) error {
+	if !h.hosted() {
+		if err := h.disconnect(r.Context(), a); err != nil {
+			return err
+		}
+		return done(w)
+	}
+	c, err := r.Cookie(h.cookie())
+	if err != nil {
+		return errSignIn
+	}
+	if err := h.endSession(r.Context(), c.Value); err != nil {
+		return err
+	}
+	h.lockAll(a.ID)
+	http.SetCookie(w, &http.Cookie{Name: h.cookie(), Path: "/", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode})
+	return done(w)
+}
+
+func (h handler) accept(w http.ResponseWriter, r *http.Request, a account) error {
+	if _, err := h.db.ExecContext(r.Context(), `UPDATE accounts SET accepted = ? WHERE id = ?`, h.now().Unix(), a.ID); err != nil {
+		return err
+	}
+	return done(w)
+}
+
+func (h handler) budget(w http.ResponseWriter, r *http.Request, a account) error {
+	var in struct{ Games int }
+	if err := h.json(w, r, &in); err != nil {
+		return err
+	}
+	if in.Games < blockGames || in.Games > h.limits.BigGames {
+		return &Error{Status: http.StatusBadRequest, Message: fmt.Sprintf("choose between %d and %d games a day", blockGames, h.limits.BigGames)}
+	}
+	if _, err := h.db.ExecContext(r.Context(), `UPDATE accounts SET budget = ? WHERE id = ?`, in.Games, a.ID); err != nil {
+		return err
+	}
+	h.wake()
+	return done(w)
+}
+
+func (h handler) removeAccount(w http.ResponseWriter, r *http.Request, a account) error {
+	var in struct{ Name string }
+	if err := h.json(w, r, &in); err != nil {
+		return err
+	}
+	if !strings.EqualFold(in.Name, a.Name) {
+		return &Error{Status: http.StatusBadRequest, Message: "the name does not match, so nothing was deleted"}
+	}
+	if err := h.deleteAccount(r.Context(), a); err != nil {
+		return err
+	}
+	return done(w)
+}
+
+func (h handler) job(w http.ResponseWriter, r *http.Request, a account) (err error) {
+	id := r.PathValue("job")
+	switch r.PathValue("action") {
+	case "pause":
+		err = h.pauseJob(r.Context(), a, id, true)
+	case "resume":
+		err = h.pauseJob(r.Context(), a, id, false)
+	case "cancel":
+		err = h.cancelJob(r.Context(), a, id)
+	default:
+		err = errNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return done(w)
+}
+
+// ---- Storages ----
+
+func (h handler) create(w http.ResponseWriter, r *http.Request, a account) error {
+	var in struct{ Name string }
+	if err := h.json(w, r, &in); err != nil {
+		return err
+	}
+	id, key, err := h.createStorage(r.Context(), a, in.Name)
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusCreated, map[string]string{"id": id, "key": key})
+}
+
+func (h handler) openAny(w http.ResponseWriter, r *http.Request, a account) error {
+	var in struct{ Key, Storage string }
+	if err := h.json(w, r, &in); err != nil {
+		return err
+	}
+	st, err := h.openStorage(r.Context(), a, in.Key, in.Storage)
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, map[string]string{"id": st.id})
+}
+
+func (h handler) lockOne(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	h.lock(a.ID, id)
+	return done(w)
+}
+
+func (h handler) remove(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	var in struct{ Name string }
+	if err := h.json(w, r, &in); err != nil {
+		return err
+	}
+	games, err := h.deleteStorage(r.Context(), a, id, in.Name)
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, map[string]int{"games": games})
+}
+
+func (h handler) newAPIKey(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	key, err := h.setAPIKey(r.Context(), a, id, true)
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusCreated, map[string]string{"key": key})
+}
+
+func (h handler) revokeAPIKey(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	if _, err := h.setAPIKey(r.Context(), a, id, false); err != nil {
+		return err
+	}
+	return done(w)
+}
+
+func (h handler) overview(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	view, err := h.storageView(r.Context(), a, id)
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, view)
+}
+
+// ---- SQL ----
+
+func (h handler) sql(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	var in sqlRequest
+	if err := h.json(w, r, &in); err != nil {
+		return err
+	}
+	out, err := h.SQL(r.Context(), a, id, in)
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, out)
+}
+
+func at(r *http.Request) (uint32, error) {
+	text := r.URL.Query().Get("at")
+	if text == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseUint(text, 10, 32)
+	if err != nil {
+		return 0, &Error{Status: http.StatusBadRequest, Message: "at must be the number of a commit"}
+	}
+	return uint32(n), nil
+}
+
+func (h handler) listTables(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	seq, err := at(r)
+	if err != nil {
+		return err
+	}
+	list, err := h.tables(r.Context(), a, id, seq)
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, map[string]any{"tables": list})
+}
+
+// export returns the database as a SQLite file.
+func (h handler) export(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	seq, err := at(r)
+	if err != nil {
+		return err
+	}
+	st, err := h.opened(a.ID, id)
+	if err != nil {
+		return err
+	}
+	now := st.state.Load()
+	image, name := now.image, now.name
+	if seq > 0 {
+		if image, err = h.imageAt(st, seq); err != nil {
+			return err
+		}
+		name = fmt.Sprintf("%s-commit-%d", name, seq)
+	}
+	return attachment(w, name+".sqlite", "application/vnd.sqlite3", image)
+}
+
+func (h handler) history(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	st, err := h.opened(a.ID, id)
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, map[string]any{"commits": st.state.Load().history})
+}
+
+func (h handler) restoreCommit(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	var in struct{ Commit uint32 }
+	if err := h.json(w, r, &in); err != nil {
+		return err
+	}
+	c, err := h.restore(r.Context(), a, id, in.Commit)
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, c)
+}
+
+// ---- Files ----
+
+func attachment(w http.ResponseWriter, name, contentType string, data []byte) error {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(name)}))
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Write(data)
+	return nil
+}
+
+func (h handler) list(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	files, err := h.listFiles(r.Context(), a, id, r.URL.Query().Get("prefix"))
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, map[string]any{"files": files})
+}
+
+func (h handler) put(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	if _, err := h.opened(a.ID, id); err != nil {
+		return err
+	}
+	data, err := h.body(w, r, MaxFileBytes)
+	if err != nil {
+		return err
+	}
+	contentType := r.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	query := r.URL.Query()
+	dry := query.Get("dry") == "1"
+	out, err := h.putFile(r.Context(), a, id, r.PathValue("name"), contentType, data, dry, query.Get("queue") == "1")
+	if err != nil {
+		return err
+	}
+	status := http.StatusOK
+	switch {
+	case dry:
+	case out.Direct && !out.Replaces:
+		status = http.StatusCreated
+	case !out.Direct:
+		status = http.StatusAccepted
+	}
+	return reply(w, status, out)
+}
+
+func (h handler) get(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	f, data, uploading, err := h.readFile(r.Context(), a, id, r.PathValue("name"))
+	if err != nil {
+		return err
+	}
+	if uploading {
+		w.Header().Set("X-Chess-DB-Uploading", "1")
+	}
+	return attachment(w, f.Name, f.Type, data)
+}
+
+func (h handler) deleteOne(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	if err := h.deleteFile(r.Context(), a, id, r.PathValue("name")); err != nil {
+		return err
+	}
+	return done(w)
+}
+
+// ---- Games ----
+
+func (h handler) listBlocks(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	list, err := h.blocks(r.Context(), a, id)
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, map[string]any{"blocks": list})
+}
+
+type gameView struct {
+	BitOffset int          `json:"bitOffset"`
+	Result    string       `json:"result"`
+	PGN       string       `json:"pgn"`
+	Moves     []codec.Move `json:"moves"`
+}
+
+func showGames(w http.ResponseWriter, traces []codec.GameTrace) error {
+	list := make([]gameView, len(traces))
+	for i, t := range traces {
+		list[i] = gameView(t)
+	}
+	return reply(w, http.StatusOK, map[string]any{"games": list})
+}
+
+func (h handler) showBlock(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	traces, err := h.games(r.Context(), a, id, r.PathValue("block"))
+	if err != nil {
+		return err
+	}
+	return showGames(w, traces)
+}
+
+func (h handler) old(w http.ResponseWriter, r *http.Request, a account) error {
+	list, err := h.oldValues(r.Context(), a)
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, map[string]any{"values": list})
+}
+
+func (h handler) oldGet(w http.ResponseWriter, r *http.Request, a account) error {
+	v, data, _, err := h.oldValue(r.Context(), a, r.PathValue("value"))
+	if err != nil {
+		return err
+	}
+	return attachment(w, v.Key, v.Type, data)
+}
+
+func (h handler) oldGames(w http.ResponseWriter, r *http.Request, a account) error {
+	_, _, traces, err := h.oldValue(r.Context(), a, r.PathValue("value"))
+	if err != nil {
+		return err
+	}
+	return showGames(w, traces)
 }

@@ -1,0 +1,29 @@
+[Event "Chess-DB"]
+[Site "?"]
+[Date "????.??.??"]
+[Round "-"]
+[White "?"]
+[Black "?"]
+[Result "0-1"]
+
+1. b3 b6 2. b4 Nc6 3. b5 Rb8 4. Nc3 Ra8 5. Rb1 a5 6. a3 a4 7. Ra1 Ra5 8. Ra2 Ra6 9. Ra1 Ra5 10. Ra2 Ra6 11. Ra1 Ra5 12. Nxa4 Rxa4 13. Nh3 f5 14. c4 d5 15. e3 f4 16. d4 fxe3 17. c5 Nb8 18. Qh5+ g6 19. f4 bxc5 20. dxc5 e2 21. Bd2 Rc4 22. Ra2 Rxc5 23. Ra1 Rc2 24. Qg4 Ra2 25. Bb4 Rb2 26. Bxe7 Qd7 27. Qg5 Ra2 28. a4 Qxb5 29. Bd8 c6 30. Bb6 Bg4 31. Bg1 Ba3 32. Bf2 Rxa1+ 33. Kd2 Nd7 34. Ke3 Qc5+ 35. Kd2 Rd1# 0-1
+
+[Event "Chess-DB"]
+[Site "?"]
+[Date "????.??.??"]
+[Round "-"]
+[White "?"]
+[Black "?"]
+[Result "1-0"]
+
+1. b4 d6 2. a3 b5 3. d4 Nc6 4. Bh6 Nxb4 5. Qd2 Bf5 6. Kd1 e6 7. Qe3 Na2 8. Qg3 Be4 9. h4 Bc6 10. Nh3 Be7 11. Qxg7 Bf3 12. exf3 b4 13. Qxh8 Rb8 14. Rg1 Rb5 15. Bg5 Rd5 16. a4 a6 17. Bd3 b3 18. Bxe7 Re5 19. Bb5+ c6 20. Nf4 f5 21. Rh1 Qa5 22. Nh3 Qb4 23. Rf1 Qc3 24. Re1 Kf7 25. Rxe5 Nb4 26. Bxa6 b2 27. Ra3 Nxa6 28. Ra1 bxa1=Q 29. Ra5 Qd2+ 30. Kxd2 Qa3 31. Rxa6 Qa2 32. Bd8 Qxa4 33. c3 Qc2+ 34. Kxc2 c5 35. Bf6 f4 36. c4 cxd4 37. Ra1 d5 38. c5 Ne7 39. Bg5 e5 40. Ra2 d3+ 41. Kb2 Nf5 42. Nd2 d4 43. c6 e4 44. g4 Ng3 45. fxg3 e3 46. c7 exd2 47. Ra8 h5 48. Rc8 d1=B 49. gxh5 Ba4 50. Qg8# 1-0
+
+[Event "Chess-DB"]
+[Site "?"]
+[Date "????.??.??"]
+[Round "-"]
+[White "?"]
+[Black "?"]
+[Result "*"]
+
+1. e3 a5 2. e4 f6 3. c3 b5 4. d4 Ba6 5. Bd3 Qc8 6. Qa4 e6 7. a3 Bb7 *

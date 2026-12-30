@@ -1,5 +1,10 @@
-"""Minimal Chess-DB client using only the standard library."""
+"""A small client for the Chess-DB API, using only the standard library.
 
+A client reaches one storage, the one its API key belongs to, while that
+storage is open.
+"""
+
+import base64
 import json
 import urllib.error
 import urllib.parse
@@ -7,52 +12,90 @@ import urllib.request
 
 
 class ChessDBError(Exception):
-    """Any non-success response. `status` is the HTTP status code."""
+    """Any answer other than success.
 
-    def __init__(self, status, message):
+    Status 423 means that the storage is locked, 429 or 503 that there is no
+    room now; `retry_at` is then a time in ISO 8601.
+    """
+
+    def __init__(self, status, message, retry_at=None):
         super().__init__(f"chessdb: {status}: {message}")
         self.status = status
+        self.retry_at = retry_at
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    # Never carry data to another host; a 3xx surfaces as an error instead.
+    # Never carry the key to another host. A redirect becomes an error instead.
     def redirect_request(self, *args):
         return None
 
 
+def _to_json(value):
+    if isinstance(value, (bytes, bytearray)):
+        return {"base64": base64.b64encode(value).decode()}
+    return value
+
+
+def _to_value(item):
+    return base64.b64decode(item["base64"]) if item.keys() == {"base64"} else item
+
+
+def _path(name):
+    return "files/" + urllib.parse.quote(name, safe="/")
+
+
 class Client:
-    def __init__(self, base_url, timeout=30):
-        self._base = base_url.rstrip("/")
-        self._timeout = timeout
+    def __init__(self, server, api_key, timeout=180):
+        """The server is an address such as http://127.0.0.1:8347."""
+        self._base = server.rstrip("/") + "/api/v1/"
+        self._key = api_key
+        self._timeout = timeout  # a write goes to Lichess and back
         self._opener = urllib.request.build_opener(_NoRedirect)
 
-    def put(self, key, value, content_type="application/octet-stream"):
-        """Store bytes. Return True if created, False if replaced."""
-        status, _, _ = self._send("PUT", key, value, {"Content-Type": content_type})
-        return status == 201
+    def sql(self, text, params=()):
+        """Run one or more statements as one transaction.
 
-    def get(self, key):
-        """Return (bytes, content type)."""
-        _, value, content_type = self._send("GET", key)
-        return value, content_type
+        Return {"results": [{"columns", "rows", "changes"}], "commit", "games"}.
+        """
+        body = json.dumps({"sql": text, "params": [_to_json(p) for p in params]}).encode()
+        _, data = self._send("POST", "sql", body, "application/json")
+        return json.loads(data, object_hook=_to_value)
 
-    def delete(self, key):
-        self._send("DELETE", key)
+    def files(self, prefix=""):
+        """List the files whose names start with a prefix."""
+        _, data = self._send("GET", "files?prefix=" + urllib.parse.quote(prefix, safe=""))
+        return json.loads(data)["files"]
 
-    def _send(self, method, key, body=None, headers=None):
-        request = urllib.request.Request(
-            f"{self._base}/v1/keys/{urllib.parse.quote(key, safe='')}",
-            data=body,
-            method=method,
-            headers=headers or {},
-        )
+    def put(self, name, data, content_type="application/octet-stream", queue=False):
+        """Store bytes, or replace them.
+
+        A big file is refused with status 413, unless queue is true: then the
+        server sends it over several days. Return True if that is the case.
+        """
+        status, _ = self._send("PUT", _path(name) + ("?queue=1" if queue else ""), data, content_type)
+        return status == 202
+
+    def get(self, name):
+        """Return the bytes of a file."""
+        return self._send("GET", _path(name))[1]
+
+    def delete(self, name):
+        self._send("DELETE", _path(name))
+
+    def _send(self, method, path, body=None, content_type=None):
+        headers = {"Authorization": "Bearer " + self._key}
+        if content_type:
+            headers["Content-Type"] = content_type
+        request = urllib.request.Request(self._base + path, body, headers, method=method)
         try:
             with self._opener.open(request, timeout=self._timeout) as response:
-                return response.status, response.read(), response.headers.get("Content-Type", "")
-        except urllib.error.HTTPError as error:
-            with error:
-                try:
-                    message = json.load(error)["error"]
-                except (ValueError, KeyError, TypeError):
-                    message = error.reason
-            raise ChessDBError(error.code, message) from None
+                return response.status, response.read()
+        except urllib.error.HTTPError as err:
+            with err:
+                raw = err.read()
+            try:
+                detail = json.loads(raw)
+                message = detail["error"]
+            except (ValueError, KeyError, TypeError):
+                detail, message = {}, err.reason
+            raise ChessDBError(err.code, message, detail.get("retryAt")) from None
