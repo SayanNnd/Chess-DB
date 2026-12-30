@@ -9,24 +9,13 @@
   <script src="/app.js" type="module"></script>
 </head>
 <body>
-  <header class="bar">
+  <header>
     <h1>Chess-DB</h1>
-    <button type="button" id="disconnect" hidden>Sign out</button>
   </header>
   <p id="status" role="status"></p>
 
   <main>
-    <!-- The token input has no name, so it can never be submitted into a URL. -->
-    <form id="connect" class="panel">
-      <label for="token">Project token</label>
-      <div class="row">
-        <input id="token" type="password" autocomplete="off" spellcheck="false" required aria-describedby="token-hint">
-        <button class="primary">Connect</button>
-      </div>
-      <p id="token-hint" class="hint">Kept in memory for this page only. Reloading the page signs you out.</p>
-    </form>
-
-    <div id="workspace" hidden>
+    <div id="workspace">
       <section class="panel keys" aria-labelledby="keys-title">
         <div class="bar">
           <h2 id="keys-title">Keys</h2>

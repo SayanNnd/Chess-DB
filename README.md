@@ -2,11 +2,11 @@
 
 A self-hosted key-value store that saves every value as legal chess games. You send bytes over HTTP, and the server stores the games in private studies on your own Lichess account, or as PGN files on your disk. Replaying the moves gives back the exact bytes.
 
-It is a toy experiment for one person on their own computer, not a serious database. Games are not encrypted: anyone with the moves can recover the value. Store only non-sensitive data and keep your original files.
+It is a toy experiment for one person on their own computer, not a serious database. **Values are not encrypted**: anyone with the moves can recover the value. Store only non-sensitive data and keep your original files.
 
 ## Status
 
-Working: the encoder and decoder, a command line tool, the HTTP server, the web UI, and Go, JavaScript and Python clients. Lichess storage has been tested only against a fake Lichess server so far, not the real site.
+Working: the encoder and decoder, a command line tool, the HTTP server, the web UI, and Go, JavaScript and Python clients. The automated tests use a fake Lichess server, never the real site.
 
 ## How the encoding works
 
@@ -26,21 +26,20 @@ Needs Go 1.27.5 or later.
 ```text
 git clone https://github.com/SayanNnd/Chess-DB
 cd Chess-DB
-go run ./cmd/chessdb token issue demo
 go run ./cmd/chessdb serve
 ```
 
-Open <http://127.0.0.1:8347> and connect with the token that the first command printed. In the web UI you can store, open, replace and delete values, and replay each game to see which bits every move carries.
+Open <http://127.0.0.1:8347> in a browser. There is no login. You can store, open, replace and delete values, and replay each game to see which bits every move carries.
 
 Data goes to `./data`; choose another place with `-data DIR`. If another app's page appears at that address, your browser cached it for that port; start the server with a different one, such as `-addr 127.0.0.1:8348`.
 
 `chessdb` below means `go run ./cmd/chessdb`, or the binary from `go build ./cmd/chessdb`.
 
-`chessdb token issue` on an existing project replaces its token. `chessdb token revoke demo` disables it and keeps the data. Both work while the server runs.
+Because there is no login, the server accepts only connections from this computer and refuses requests that other websites make through your browser. Any program or person using this computer can still read and change your values.
 
-Outside localhost the server requires HTTPS: `chessdb serve -addr 0.0.0.0:8443 -tls-cert cert.pem -tls-key key.pem`.
+A data directory from an earlier version, with projects and tokens, is upgraded the first time it is opened. Stop the old server first. The earlier index is saved next to the new one as `index-before-upgrade-*.db`. If two projects used the same key, the first keeps it and the other becomes `project:key`.
 
-`chessdb backup NEW_DIR` copies the index and the games. It leaves out the Lichess login and does not download values stored there. To restore, pass that directory to `-data`. Games alone cannot recover project names or keys.
+`chessdb backup NEW_DIR` copies the index and the games. It leaves out the Lichess login and does not download values stored there. To restore, pass that directory to `-data`. Games alone cannot recover keys.
 
 ## Lichess storage
 
@@ -66,7 +65,7 @@ chessdb check games.pgn
 
 ## HTTP API
 
-Send `Authorization: Bearer TOKEN` with every request. The token selects the project. Keys match `[A-Za-z0-9._:-]{1,128}`, except `.` and `..`. Values are at most 64 KiB on disk and 4 KiB on Lichess.
+No login is needed. Requests must use `localhost`, `127.0.0.1` or `[::1]` as the host, and browsers may call the API only from its own page. Keys match `[A-Za-z0-9._:-]{1,128}`, except `.` and `..`. Values are at most 64 KiB on disk and 4 KiB on Lichess.
 
 | Request | Result |
 | --- | --- |
@@ -79,15 +78,15 @@ Send `Authorization: Bearer TOKEN` with every request. The token selects the pro
 | `POST /v1/lichess` | Starts a login: `{"url"}`. Open it in the same browser. |
 | `DELETE /v1/lichess` | Revokes the Lichess token and forgets it. |
 
-Errors are `{"error":"message"}`: `400` malformed key, `401` missing, invalid or revoked token, `409` Lichess account not connected, `413` value too large, `500` a stored game is missing or corrupt, `502` Lichess failed or refused, `503` Lichess rate limit. Partial data is never returned.
+Errors are `{"error":"message"}`: `400` malformed key, `403` another host name or website, `409` Lichess account not connected, `413` value too large, `500` a stored game is missing or corrupt, `502` Lichess failed or refused, `503` Lichess rate limit. Partial data is never returned.
 
 ## Clients
 
 Clients without chess dependencies are in [sdk](sdk) (Go, JavaScript, Python). Examples that store JSON under `user:123`:
 
 ```text
-CHESSDB_TOKEN=... go run ./examples/go
-CHESSDB_TOKEN=... node examples/js/main.mjs
+go run ./examples/go
+node examples/js/main.mjs
 ```
 
 ## Tests
@@ -98,7 +97,7 @@ go test ./...
 go test ./codec -run xx -fuzz FuzzRoundTrip -fuzztime 30s
 ```
 
-They cover round trips, damaged PGN files, restarts, interrupted and concurrent writes, tokens, backups, and Lichess storage against a fake Lichess server (login, partial imports, failed replacements, rate limits, revoked access, altered games). The web UI and the clients have no automated tests in this repository.
+They cover round trips, damaged PGN files, restarts, interrupted and concurrent writes, requests from other websites, upgrades, backups, and Lichess storage against a fake Lichess server (login, partial imports, failed replacements, rate limits, revoked access, altered games). The web UI and the clients have no automated tests in this repository.
 
 ## Limits
 

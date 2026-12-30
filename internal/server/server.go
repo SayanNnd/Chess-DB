@@ -29,7 +29,8 @@ var validKey = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 type handler struct{ store *Store }
 
-// NewHandler serves the HTTP API and the web UI.
+// NewHandler serves the HTTP API and the web UI. There is no login, so it must
+// listen on a loopback address only.
 func NewHandler(store *Store) http.Handler {
 	h := handler{store}
 	web, err := fs.Sub(webFiles, "web")
@@ -38,10 +39,10 @@ func NewHandler(store *Store) http.Handler {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(web))
-	mux.HandleFunc("GET /v1/keys", h.auth(h.list))
-	mux.HandleFunc("GET /v1/lichess", h.auth(h.lichessStatus))
-	mux.HandleFunc("POST /v1/lichess", h.auth(h.lichessConnect))
-	mux.HandleFunc("DELETE /v1/lichess", h.auth(h.lichessDisconnect))
+	mux.HandleFunc("GET /v1/keys", h.list)
+	mux.HandleFunc("GET /v1/lichess", h.lichessStatus)
+	mux.HandleFunc("POST /v1/lichess", h.lichessConnect)
+	mux.HandleFunc("DELETE /v1/lichess", h.lichessDisconnect)
 	mux.HandleFunc("GET "+callbackPath, h.lichessCallback)
 	mux.HandleFunc("PUT /v1/keys/{key}", h.keyed(h.put))
 	mux.HandleFunc("GET /v1/keys/{key}", h.keyed(h.get))
@@ -50,9 +51,18 @@ func NewHandler(store *Store) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		// Any website can point its own name at 127.0.0.1 (DNS rebinding).
+		if !isLoopbackHost(hostname(r.Host)) {
+			fail(w, http.StatusForbidden, "open this server as localhost or 127.0.0.1")
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/v1/") {
 			w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox")
 			w.Header().Set("Cache-Control", "no-store")
+			if !sameOrigin(r) {
+				fail(w, http.StatusForbidden, "requests from other websites are not allowed")
+				return
+			}
 			// ServeMux would redirect keys such as ".." instead of rejecting them.
 			if path.Clean(r.URL.Path) != r.URL.Path {
 				fail(w, http.StatusBadRequest, "malformed key")
@@ -75,35 +85,15 @@ func fail(w http.ResponseWriter, status int, message string) {
 	reply(w, status, map[string]string{"error": message})
 }
 
-func (h handler) auth(next func(http.ResponseWriter, *http.Request, int64)) http.HandlerFunc {
+func (h handler) keyed(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-		if !strings.EqualFold(scheme, "Bearer") {
-			token = ""
-		}
-		project, err := h.store.Authenticate(r.Context(), token)
-		if errors.Is(err, ErrNotFound) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			fail(w, http.StatusUnauthorized, "missing or invalid token")
-			return
-		}
-		if err != nil {
-			internal(w, "authenticate", err)
-			return
-		}
-		next(w, r, project)
-	}
-}
-
-func (h handler) keyed(next func(http.ResponseWriter, *http.Request, int64, string)) http.HandlerFunc {
-	return h.auth(func(w http.ResponseWriter, r *http.Request, project int64) {
 		key := r.PathValue("key")
 		if !validKey.MatchString(key) {
 			fail(w, http.StatusBadRequest, "key must match [A-Za-z0-9._:-]{1,128} and not be . or ..")
 			return
 		}
-		next(w, r, project, key)
-	})
+		next(w, r, key)
+	}
 }
 
 func internal(w http.ResponseWriter, action string, err error) {
@@ -138,11 +128,11 @@ func readFailed(w http.ResponseWriter, err error) {
 	fail(w, http.StatusInternalServerError, "stored games are missing or corrupt")
 }
 
-func (h handler) put(w http.ResponseWriter, r *http.Request, project int64, key string) {
+func (h handler) put(w http.ResponseWriter, r *http.Request, key string) {
 	target := r.URL.Query().Get("store")
 	if target == "" {
 		target = "local"
-		if _, err := h.store.lichess.account(project); !errors.Is(err, errNotConnected) {
+		if _, err := h.store.lichess.account(); !errors.Is(err, errNotConnected) {
 			target = "lichess"
 		}
 	}
@@ -163,7 +153,7 @@ func (h handler) put(w http.ResponseWriter, r *http.Request, project int64, key 
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	created, err := h.store.Put(r.Context(), project, key, contentType, value, target == "lichess")
+	created, err := h.store.Put(r.Context(), key, contentType, value, target == "lichess")
 	if err != nil {
 		internal(w, "store value", err)
 		return
@@ -175,8 +165,8 @@ func (h handler) put(w http.ResponseWriter, r *http.Request, project int64, key 
 	}
 }
 
-func (h handler) get(w http.ResponseWriter, r *http.Request, project int64, key string) {
-	value, contentType, err := h.store.Get(r.Context(), project, key)
+func (h handler) get(w http.ResponseWriter, r *http.Request, key string) {
+	value, contentType, err := h.store.Get(r.Context(), key)
 	if err != nil {
 		readFailed(w, err)
 		return
@@ -186,16 +176,16 @@ func (h handler) get(w http.ResponseWriter, r *http.Request, project int64, key 
 	w.Write(value)
 }
 
-func (h handler) delete(w http.ResponseWriter, r *http.Request, project int64, key string) {
-	if err := h.store.Delete(r.Context(), project, key); err != nil {
+func (h handler) delete(w http.ResponseWriter, r *http.Request, key string) {
+	if err := h.store.Delete(r.Context(), key); err != nil {
 		internal(w, "delete value", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h handler) list(w http.ResponseWriter, r *http.Request, project int64) {
-	entries, err := h.store.List(r.Context(), project)
+func (h handler) list(w http.ResponseWriter, r *http.Request) {
+	entries, err := h.store.List(r.Context())
 	if err != nil {
 		internal(w, "list keys", err)
 		return
@@ -203,13 +193,13 @@ func (h handler) list(w http.ResponseWriter, r *http.Request, project int64) {
 	reply(w, http.StatusOK, map[string]any{"keys": entries})
 }
 
-func (h handler) game(w http.ResponseWriter, r *http.Request, project int64, key string) {
+func (h handler) game(w http.ResponseWriter, r *http.Request, key string) {
 	n, err := strconv.Atoi(r.PathValue("n"))
 	if err != nil {
 		fail(w, http.StatusBadRequest, "game must be a number")
 		return
 	}
-	trace, err := h.store.Game(r.Context(), project, key, n)
+	trace, err := h.store.Game(r.Context(), key, n)
 	if err != nil {
 		readFailed(w, err)
 		return
@@ -227,8 +217,8 @@ func (h handler) game(w http.ResponseWriter, r *http.Request, project int64, key
 
 const callbackPath = "/lichess/callback"
 
-func (h handler) lichessStatus(w http.ResponseWriter, r *http.Request, project int64) {
-	a, err := h.store.lichess.account(project)
+func (h handler) lichessStatus(w http.ResponseWriter, r *http.Request) {
+	a, err := h.store.lichess.account()
 	if err != nil && !errors.Is(err, errNotConnected) {
 		internal(w, "read Lichess account", err)
 		return
@@ -236,21 +226,17 @@ func (h handler) lichessStatus(w http.ResponseWriter, r *http.Request, project i
 	reply(w, http.StatusOK, map[string]any{"connected": err == nil, "user": a.User, "maxBytes": MaxLichessBytes})
 }
 
-func (h handler) lichessConnect(w http.ResponseWriter, r *http.Request, project int64) {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	state, link := h.store.lichess.startLogin(project, scheme+"://"+r.Host+callbackPath)
+func (h handler) lichessConnect(w http.ResponseWriter, r *http.Request) {
+	state, link := h.store.lichess.startLogin("http://" + r.Host + callbackPath)
 	// The cookie ties the login to this browser, so a forwarded link cannot
 	// attach someone else's Lichess account.
 	http.SetCookie(w, &http.Cookie{Name: "lichess_state", Value: state, Path: callbackPath, MaxAge: 600,
-		HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteLaxMode})
+		HttpOnly: true, SameSite: http.SameSiteLaxMode})
 	reply(w, http.StatusOK, map[string]string{"url": link})
 }
 
-func (h handler) lichessDisconnect(w http.ResponseWriter, r *http.Request, project int64) {
-	if err := h.store.lichess.disconnect(r.Context(), project); err != nil {
+func (h handler) lichessDisconnect(w http.ResponseWriter, r *http.Request) {
+	if err := h.store.lichess.disconnect(r.Context()); err != nil {
 		internal(w, "disconnect Lichess", err)
 		return
 	}
@@ -287,6 +273,21 @@ func (h handler) lichessCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	io.WriteString(w, "Lichess is connected. You can close this tab and return to Chess-DB.\n")
+}
+
+// sameOrigin rejects requests that a browser sends for another website, or for
+// another app on a different localhost port. Other programs send neither header.
+func sameOrigin(r *http.Request) bool {
+	site, origins := r.Header.Get("Sec-Fetch-Site"), r.Header.Values("Origin")
+	return (site == "" || site == "same-origin" || site == "none") &&
+		(len(origins) == 0 || len(origins) == 1 && origins[0] == "http://"+r.Host)
+}
+
+func hostname(hostport string) string {
+	if host, _, err := net.SplitHostPort(hostport); err == nil {
+		return host
+	}
+	return strings.Trim(hostport, "[]")
 }
 
 func isLoopbackHost(host string) bool {

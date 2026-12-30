@@ -183,9 +183,9 @@ func (f *fakeLichess) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // browser follows the login like a user would and returns the final page.
-func (e *env) login(token string) (*http.Client, string) {
+func (e *env) login() (*http.Client, string) {
 	e.t.Helper()
-	status, body, header := e.do(token, "POST", "/v1/lichess", "")
+	status, body, header := e.do("POST", "/v1/lichess", "")
 	var out struct{ URL string }
 	if err := json.Unmarshal([]byte(body), &out); status != 200 || err != nil {
 		e.t.Fatalf("start login: %d %s", status, body)
@@ -208,17 +208,16 @@ func open(t *testing.T, client *http.Client, link string) (int, string) {
 	return res.StatusCode, string(body)
 }
 
-func startLinked(t *testing.T) (*env, *fakeLichess, string) {
+func startLinked(t *testing.T) (*env, *fakeLichess) {
 	t.Helper()
 	f := newFakeLichess(t)
 	e := start(t, t.TempDir())
 	e.store.lichess.base = f.url
-	token := e.token("a")
-	client, link := e.login(token)
+	client, link := e.login()
 	if status, body := open(t, client, link); status != 200 {
 		t.Fatalf("login: %d %s", status, body)
 	}
-	return e, f, token
+	return e, f
 }
 
 func changedMove(pgn string) string {
@@ -226,31 +225,31 @@ func changedMove(pgn string) string {
 }
 
 func TestLichessRoundTrip(t *testing.T) {
-	e, f, token := startLinked(t)
+	e, f := startLinked(t)
 	// Holds checkmates, a stalemate and unfinished games.
 	value := strings.Repeat("ad", 300) + strings.Repeat("v", 300)
-	e.want(token, "PUT", user, strings.Repeat("v", 300), 201, "")
+	e.want("PUT", user, strings.Repeat("v", 300), 201, "")
 	if all := strings.Join(f.ours(), "\n"); !strings.Contains(all, `"1/2-1/2"`) {
 		t.Fatal("test value has no drawn game")
 	}
-	e.want(token, "GET", user, "", 200, strings.Repeat("v", 300))
-	e.want(token, "PUT", user, value, 204, "")
+	e.want("GET", user, "", 200, strings.Repeat("v", 300))
+	e.want("PUT", user, value, 204, "")
 	all := f.ours()
 	if !strings.Contains(strings.Join(all, "\n"), "#") {
 		t.Fatal("test value has no checkmate")
 	}
-	e.want(token, "GET", user, "", 200, value)
-	e.want(token, "GET", user+"/games/1", "", 200, "")
-	e.want(token, "PUT", "/v1/keys/other", "x", 201, "")
-	e.want(token, "PUT", "/v1/keys/here?store=local", "local", 201, "")
+	e.want("GET", user, "", 200, value)
+	e.want("GET", user+"/games/1", "", 200, "")
+	e.want("PUT", "/v1/keys/other", "x", 201, "")
+	e.want("PUT", "/v1/keys/here?store=local", "local", 201, "")
 
 	// The index alone finds everything again after a restart.
 	e.stop()
 	e = start(t, e.dir)
 	e.store.lichess.base = f.url
-	e.want(token, "GET", user, "", 200, value)
-	e.want(token, "GET", "/v1/keys/here", "", 200, "local")
-	if _, list, _ := e.do(token, "GET", "/v1/keys", ""); strings.Count(list, `"store":"lichess"`) != 2 || strings.Count(list, `"store":"local"`) != 1 {
+	e.want("GET", user, "", 200, value)
+	e.want("GET", "/v1/keys/here", "", 200, "local")
+	if _, list, _ := e.do("GET", "/v1/keys", ""); strings.Count(list, `"store":"lichess"`) != 2 || strings.Count(list, `"store":"local"`) != 1 {
 		t.Fatal(list)
 	}
 
@@ -261,9 +260,9 @@ func TestLichessRoundTrip(t *testing.T) {
 		}
 	})
 	studies := len(f.studies)
-	e.want(token, "DELETE", user, "", 204, "")
-	e.want(token, "DELETE", "/v1/keys/other", "", 204, "")
-	e.want(token, "GET", user, "", 404, "")
+	e.want("DELETE", user, "", 204, "")
+	e.want("DELETE", "/v1/keys/other", "", 204, "")
+	e.want("GET", user, "", 404, "")
 	if left := f.ours(); len(left) != 0 {
 		t.Fatalf("%d chapters left behind", len(left))
 	}
@@ -278,7 +277,7 @@ func TestLichessRoundTrip(t *testing.T) {
 	if mine != studies {
 		t.Fatalf("%d of %d user chapters left", mine, studies)
 	}
-	e.want(token, "PUT", user, "again", 201, "")
+	e.want("PUT", user, "again", 201, "")
 	if len(f.studies) != studies {
 		t.Fatal("emptied study not reused")
 	}
@@ -299,83 +298,81 @@ func TestLichessFailedReplaceKeepsOldValue(t *testing.T) {
 		}, 500},
 	} {
 		t.Run(name, func(t *testing.T) {
-			e, f, token := startLinked(t)
-			e.want(token, "PUT", user, "old", 201, "")
+			e, f := startLinked(t)
+			e.want("PUT", user, "old", 201, "")
 			f.set(func() { c.breakIt(f) })
-			e.want(token, "PUT", user, big, c.status, "")
+			e.want("PUT", user, big, c.status, "")
 			f.set(func() { f.acceptMax, f.mangle, f.fail = 0, nil, map[string]int{} })
 			e.store.lichess.blockedUntil = time.Time{}
-			e.want(token, "GET", user, "", 200, "old")
+			e.want("GET", user, "", 200, "old")
 			// The next write clears any leftovers and works.
-			e.want(token, "PUT", user, big, 204, "")
-			e.want(token, "GET", user, "", 200, big)
+			e.want("PUT", user, big, 204, "")
+			e.want("GET", user, "", 200, big)
 		})
 	}
 }
 
 func TestLichessRateLimit(t *testing.T) {
-	e, f, token := startLinked(t)
-	e.want(token, "PUT", user, "v", 201, "")
+	e, f := startLinked(t)
+	e.want("PUT", user, "v", 201, "")
 	f.set(func() { f.fail["GET "] = 429 })
-	status, _, header := e.do(token, "GET", user, "")
+	status, _, header := e.do("GET", user, "")
 	if status != 503 || header.Get("Retry-After") != "60" {
 		t.Fatalf("%d, Retry-After %q", status, header.Get("Retry-After"))
 	}
 	f.set(func() { f.fail = map[string]int{} })
 	before := f.count("")
-	e.want(token, "GET", user, "", 503, "")
+	e.want("GET", user, "", 503, "")
 	if wait := time.Until(e.store.lichess.blockedUntil); wait < 55*time.Second || f.count("") != before {
 		t.Fatalf("pause %v, %d extra calls", wait, f.count("")-before)
 	}
 	e.store.lichess.blockedUntil = time.Now()
-	e.want(token, "GET", user, "", 200, "v")
+	e.want("GET", user, "", 200, "v")
 }
 
 func TestLichessTamperedOrRevoked(t *testing.T) {
-	e, f, token := startLinked(t)
+	e, f := startLinked(t)
 	value := strings.Repeat("v", 300)
-	e.want(token, "PUT", user, value, 201, "")
+	e.want("PUT", user, value, 201, "")
 	for name, mangle := range map[string]func(string) string{
 		"changed move":    changedMove,
 		"missing chapter": func(p string) string { return p[:strings.LastIndex(p, "[Event")] },
 	} {
 		f.set(func() { f.mangle = mangle })
-		status, body, _ := e.do(token, "GET", user, "")
+		status, body, _ := e.do("GET", user, "")
 		if status != 500 || strings.Contains(body, "vvv") {
 			t.Fatalf("%s: %d %s", name, status, body)
 		}
 	}
 	f.set(func() { f.mangle = nil; f.token = "" })
-	status, body, _ := e.do(token, "GET", user, "")
+	status, body, _ := e.do("GET", user, "")
 	if status != 502 || !strings.Contains(body, "reconnect") {
 		t.Fatalf("revoked: %d %s", status, body)
 	}
-	e.want(token, "DELETE", user, "", 502, "")
-	client, link := e.login(token)
+	e.want("DELETE", user, "", 502, "")
+	client, link := e.login()
 	open(t, client, link)
-	e.want(token, "GET", user, "", 200, value)
+	e.want("GET", user, "", 200, value)
 }
 
 func TestLichessValueTooLarge(t *testing.T) {
-	e, f, token := startLinked(t)
+	e, f := startLinked(t)
 	before := f.count("")
-	e.want(token, "PUT", user, strings.Repeat("v", MaxLichessBytes+1), 413, "")
-	e.want(token, "PUT", user, strings.Repeat("\x00", MaxLichessBytes), 413, "") // too many short games
+	e.want("PUT", user, strings.Repeat("v", MaxLichessBytes+1), 413, "")
+	e.want("PUT", user, strings.Repeat("\x00", MaxLichessBytes), 413, "") // too many short games
 	if f.count("") != before {
 		t.Fatal("contacted Lichess for a value that does not fit")
 	}
-	e.want(token, "PUT", user+"?store=elsewhere", "v", 400, "")
+	e.want("PUT", user+"?store=elsewhere", "v", 400, "")
 }
 
 func TestLichessLogin(t *testing.T) {
 	f := newFakeLichess(t)
 	e := start(t, t.TempDir())
 	e.store.lichess.base = f.url
-	token, other := e.token("a"), e.token("b")
-	e.want("", "POST", "/v1/lichess", "", 401, "")
-	e.want(token, "PUT", user+"?store=lichess", "v", 409, "")
+	e.want("PUT", user+"?store=lichess", "v", 409, "")
 
-	client, link := e.login(token)
+	client, link := e.login()
 	u, _ := url.Parse(link)
 	callback := e.web.URL + callbackPath + "?code=thecode&state="
 	if status, _ := open(t, http.DefaultClient, callback+u.Query().Get("state")); status != 400 {
@@ -395,12 +392,9 @@ func TestLichessLogin(t *testing.T) {
 	}
 
 	secret := f.token
-	_, body, _ := e.do(token, "GET", "/v1/lichess", "")
+	_, body, _ := e.do("GET", "/v1/lichess", "")
 	if !strings.Contains(body, `"connected":true`) || !strings.Contains(body, "Tester") || strings.Contains(body, secret) {
 		t.Fatal(body)
-	}
-	if _, body, _ := e.do(other, "GET", "/v1/lichess", ""); !strings.Contains(body, `"connected":false`) {
-		t.Fatalf("another project sees the account: %s", body)
 	}
 	files, _ := filepath.Glob(filepath.Join(e.dir, "*"))
 	for _, file := range files {
@@ -417,7 +411,7 @@ func TestLichessLogin(t *testing.T) {
 		t.Fatal("backup holds the Lichess token")
 	}
 
-	e.want(token, "DELETE", "/v1/lichess", "", 204, "")
+	e.want("DELETE", "/v1/lichess", "", 204, "")
 	if f.token != "" {
 		t.Fatal("token not revoked at Lichess")
 	}

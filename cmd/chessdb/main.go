@@ -24,9 +24,7 @@ const usage = `Usage:
   chessdb encode FILE GAMES.pgn
   chessdb decode GAMES.pgn FILE
   chessdb check GAMES.pgn                    (checks that any PGN parses; stores nothing)
-  chessdb serve [-data DIR] [-addr HOST:PORT] [-tls-cert FILE -tls-key FILE] [-lichess URL]
-  chessdb token issue [-data DIR] PROJECT    (replaces the project's earlier token)
-  chessdb token revoke [-data DIR] PROJECT
+  chessdb serve [-data DIR] [-addr HOST:PORT] [-lichess URL]
   chessdb backup [-data DIR] NEW_DIR`
 
 const lichessURL = "https://lichess.org"
@@ -43,9 +41,6 @@ func run(args []string) error {
 		return errors.New(usage)
 	}
 	command, args := args[0], args[1:]
-	if command == "token" && len(args) > 0 {
-		command, args = command+" "+args[0], args[1:]
-	}
 	flags := flag.NewFlagSet(command, flag.ExitOnError)
 	flags.Usage = func() { fmt.Fprintln(os.Stderr, usage) }
 	switch command {
@@ -64,21 +59,19 @@ func run(args []string) error {
 	case "serve":
 		data := flags.String("data", "data", "")
 		addr := flags.String("addr", "127.0.0.1:8347", "")
-		cert := flags.String("tls-cert", "", "")
-		key := flags.String("tls-key", "", "")
 		lichess := flags.String("lichess", lichessURL, "")
 		flags.Parse(args)
 		if flags.NArg() != 0 {
 			return errors.New(usage)
 		}
-		return serve(*data, *addr, *cert, *key, *lichess)
-	case "token issue", "token revoke", "backup":
+		return serve(*data, *addr, *lichess)
+	case "backup":
 		data := flags.String("data", "data", "")
 		flags.Parse(args)
 		if flags.NArg() != 1 {
 			return errors.New(usage)
 		}
-		return manage(command, *data, flags.Arg(0))
+		return backup(*data, flags.Arg(0))
 	}
 	return errors.New(usage)
 }
@@ -132,56 +125,39 @@ func check(in string, out io.Writer) error {
 	return nil
 }
 
-func manage(command, data, arg string) error {
-	if command != "token issue" {
-		// Opening would create an empty index and hide a mistyped directory.
-		if _, err := os.Stat(filepath.Join(data, "index.db")); err != nil {
-			return err
-		}
+func backup(data, dest string) error {
+	// Opening would create an empty index and hide a mistyped directory.
+	if _, err := os.Stat(filepath.Join(data, "index.db")); err != nil {
+		return err
 	}
 	store, err := server.Open(data, lichessURL)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	switch command {
-	case "token issue":
-		token, err := store.IssueToken(arg)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(os.Stderr, "Shown once. Any earlier token for this project no longer works.")
-		fmt.Println(token)
-		return nil
-	case "token revoke":
-		return store.RevokeToken(arg)
-	default:
-		return store.Backup(arg)
-	}
+	return store.Backup(dest)
 }
 
-func serve(data, addr, cert, key, lichess string) error {
-	if (cert == "") != (key == "") {
-		return errors.New("set both -tls-cert and -tls-key")
+func serve(data, addr, lichess string) error {
+	if !server.IsLoopback(addr) {
+		return fmt.Errorf("%s is not a localhost address: there is no login, so only this computer may connect", addr)
 	}
-	if cert == "" && !server.IsLoopback(addr) {
-		return fmt.Errorf("%s is not a localhost address: HTTPS is required, set -tls-cert and -tls-key", addr)
+	// Listen first, so a second server cannot upgrade an index still in use.
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
 	}
+	defer listener.Close()
 	store, err := server.Open(data, lichess)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
 	srv := &http.Server{
-		Addr:              addr,
 		Handler:           server.NewHandler(store),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       time.Minute,
 		IdleTimeout:       2 * time.Minute,
-	}
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -192,13 +168,8 @@ func serve(data, addr, cert, key, lichess string) error {
 		defer cancel()
 		done <- srv.Shutdown(timeout)
 	}()
-	if cert == "" {
-		log.Printf("listening on http://%s", listener.Addr())
-		err = srv.Serve(listener)
-	} else {
-		log.Printf("listening on https://%s", listener.Addr())
-		err = srv.ServeTLS(listener, cert, key)
-	}
+	log.Printf("listening on http://%s", listener.Addr())
+	err = srv.Serve(listener)
 	if !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

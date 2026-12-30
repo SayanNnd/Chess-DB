@@ -22,14 +22,14 @@ type Error struct {
 func (e *Error) Error() string { return fmt.Sprintf("chessdb: %d: %s", e.Status, e.Message) }
 
 type Client struct {
-	base, token string
-	http        *http.Client
+	base string
+	http *http.Client
 }
 
-func New(baseURL, token string) *Client {
-	return &Client{strings.TrimRight(baseURL, "/"), token, &http.Client{
+func New(baseURL string) *Client {
+	return &Client{strings.TrimRight(baseURL, "/"), &http.Client{
 		Timeout: 30 * time.Second,
-		// Never carry the token to another host; a 3xx surfaces as an Error instead.
+		// Never carry data to another host; a 3xx surfaces as an Error instead.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
 }
@@ -55,7 +55,6 @@ func (c *Client) send(ctx context.Context, method, key string, body []byte, cont
 	if err != nil {
 		return 0, nil, "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}

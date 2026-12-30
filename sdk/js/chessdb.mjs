@@ -9,11 +9,9 @@ export class ChessDBError extends Error {
 
 export class Client {
   #base;
-  #token;
 
-  constructor(baseURL, token) {
+  constructor(baseURL) {
     this.#base = baseURL.replace(/\/+$/, '');
-    this.#token = token;
   }
 
   /** Stores bytes (Uint8Array or string). Resolves to true if created, false if replaced. */
@@ -40,8 +38,8 @@ export class Client {
     const res = await fetch(`${this.#base}/v1/keys/${encodeURIComponent(key)}`, {
       method,
       body,
-      headers: { ...headers, Authorization: `Bearer ${this.#token}` },
-      redirect: 'error', // never carry the token to another host
+      headers,
+      redirect: 'error', // never carry data to another host
       signal: AbortSignal.timeout(30_000),
     });
     if (res.ok) return res;

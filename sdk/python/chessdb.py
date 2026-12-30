@@ -15,15 +15,14 @@ class ChessDBError(Exception):
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    # Never carry the token to another host; a 3xx surfaces as an error instead.
+    # Never carry data to another host; a 3xx surfaces as an error instead.
     def redirect_request(self, *args):
         return None
 
 
 class Client:
-    def __init__(self, base_url, token, timeout=30):
+    def __init__(self, base_url, timeout=30):
         self._base = base_url.rstrip("/")
-        self._token = token
         self._timeout = timeout
         self._opener = urllib.request.build_opener(_NoRedirect)
 
@@ -45,7 +44,7 @@ class Client:
             f"{self._base}/v1/keys/{urllib.parse.quote(key, safe='')}",
             data=body,
             method=method,
-            headers={**(headers or {}), "Authorization": f"Bearer {self._token}"},
+            headers=headers or {},
         )
         try:
             with self._opener.open(request, timeout=self._timeout) as response:

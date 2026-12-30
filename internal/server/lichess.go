@@ -55,7 +55,6 @@ type account struct {
 }
 
 type pendingLogin struct {
-	project               int64
 	verifier, redirectURI string
 	expires               time.Time
 }
@@ -134,13 +133,24 @@ func (l *lichess) call(ctx context.Context, token, method, path string, form url
 
 // ---- Account ----
 
-func (l *lichess) tokenPath(project int64) string {
-	return filepath.Join(l.dir, fmt.Sprintf("lichess-%d.token", project))
+func (l *lichess) tokenPath() string { return filepath.Join(l.dir, "lichess.token") }
+
+// adoptLogin keeps a login saved when each project had its own, as
+// lichess-N.token. Further ones wait until the current login is disconnected.
+func (l *lichess) adoptLogin() error {
+	if _, err := os.Stat(l.tokenPath()); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	old, err := filepath.Glob(filepath.Join(l.dir, "lichess-*.token"))
+	if err != nil || len(old) == 0 {
+		return err
+	}
+	return os.Rename(old[0], l.tokenPath())
 }
 
-func (l *lichess) account(project int64) (account, error) {
+func (l *lichess) account() (account, error) {
 	var a account
-	sealed, err := os.ReadFile(l.tokenPath(project))
+	sealed, err := os.ReadFile(l.tokenPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return a, errNotConnected
 	}
@@ -154,7 +164,7 @@ func (l *lichess) account(project int64) (account, error) {
 	return a, json.Unmarshal(data, &a)
 }
 
-func (l *lichess) saveAccount(project int64, a account) error {
+func (l *lichess) saveAccount(a account) error {
 	data, err := json.Marshal(a)
 	if err != nil {
 		return err
@@ -163,7 +173,7 @@ func (l *lichess) saveAccount(project int64, a account) error {
 	if err != nil {
 		return err
 	}
-	path := l.tokenPath(project)
+	path := l.tokenPath()
 	if err := os.WriteFile(path+".new", sealed, 0o600); err != nil {
 		return err
 	}
@@ -177,17 +187,13 @@ func randomString() string {
 }
 
 // startLogin begins the OAuth PKCE flow and returns the page to send the user to.
-func (l *lichess) startLogin(project int64, redirectURI string) (state, link string) {
+func (l *lichess) startLogin(redirectURI string) (state, link string) {
 	state, verifier := randomString(), randomString()
 	challenge := sha256.Sum256([]byte(verifier))
 	l.loginMu.Lock()
 	defer l.loginMu.Unlock()
-	for s, p := range l.logins {
-		if p.project == project || time.Now().After(p.expires) {
-			delete(l.logins, s)
-		}
-	}
-	l.logins[state] = pendingLogin{project, verifier, redirectURI, time.Now().Add(10 * time.Minute)}
+	clear(l.logins) // only the latest login can finish
+	l.logins[state] = pendingLogin{verifier, redirectURI, time.Now().Add(10 * time.Minute)}
 	return state, l.base + "/oauth?" + url.Values{
 		"response_type":         {"code"},
 		"client_id":             {lichessClientID},
@@ -236,14 +242,14 @@ func (l *lichess) finishLogin(ctx context.Context, p pendingLogin, code string) 
 	if err := json.Unmarshal(body, &user); err != nil || user.Username == "" {
 		return errors.New("Lichess returned no username")
 	}
-	return l.saveAccount(p.project, account{user.Username, grant.AccessToken})
+	return l.saveAccount(account{user.Username, grant.AccessToken})
 }
 
 // disconnect revokes the token at Lichess, then forgets it.
-func (l *lichess) disconnect(ctx context.Context, project int64) error {
+func (l *lichess) disconnect(ctx context.Context) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	a, err := l.account(project)
+	a, err := l.account()
 	if err != nil {
 		return err
 	}
@@ -251,7 +257,7 @@ func (l *lichess) disconnect(ctx context.Context, project int64) error {
 	if _, err := l.call(ctx, a.Token, "DELETE", "/api/token", nil); err != nil && !errors.Is(err, errRefused) {
 		return err
 	}
-	return os.Remove(l.tokenPath(project))
+	return os.Remove(l.tokenPath())
 }
 
 // ---- Studies ----

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -38,23 +37,11 @@ func start(t *testing.T, dir string) *env {
 
 func (e *env) stop() { e.web.Close(); e.store.Close() }
 
-func (e *env) token(project string) string {
-	e.t.Helper()
-	token, err := e.store.IssueToken(project)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	return token
-}
-
-func (e *env) do(token, method, path, body string) (int, string, http.Header) {
+func (e *env) do(method, path, body string) (int, string, http.Header) {
 	e.t.Helper()
 	req, err := http.NewRequest(method, e.web.URL+path, strings.NewReader(body))
 	if err != nil {
 		e.t.Fatal(err)
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	if method == "PUT" {
 		req.Header.Set("Content-Type", "application/json")
@@ -71,9 +58,9 @@ func (e *env) do(token, method, path, body string) (int, string, http.Header) {
 	return res.StatusCode, string(out), res.Header
 }
 
-func (e *env) want(token, method, path, body string, status int, response string) {
+func (e *env) want(method, path, body string, status int, response string) {
 	e.t.Helper()
-	got, out, _ := e.do(token, method, path, body)
+	got, out, _ := e.do(method, path, body)
 	if got != status || response != "" && out != response {
 		e.t.Fatalf("%s %s: got %d %q, want %d %q", method, path, got, out, status, response)
 	}
@@ -81,82 +68,108 @@ func (e *env) want(token, method, path, body string, status int, response string
 
 const user = "/v1/keys/user:123"
 
-func TestTwoProjectsAcrossRestart(t *testing.T) {
+func TestAcrossRestart(t *testing.T) {
 	e := start(t, t.TempDir())
-	a, b := e.token("a"), e.token("b")
-	e.want(a, "PUT", user, `{"v":"a"}`, 201, "")
-	e.want(b, "PUT", user, `{"v":"b"}`, 201, "")
+	e.want("PUT", user, `{"v":"a"}`, 201, "")
+	e.want("PUT", "/v1/keys/b", `{"v":"b"}`, 201, "")
 	e.stop()
 
 	e = start(t, e.dir)
-	if _, _, h := e.do(a, "GET", user, ""); h.Get("Content-Type") != "application/json" {
+	if _, _, h := e.do("GET", user, ""); h.Get("Content-Type") != "application/json" {
 		t.Fatalf("content type %q", h.Get("Content-Type"))
 	}
-	e.want(a, "GET", user, "", 200, `{"v":"a"}`)
-	e.want(b, "GET", user, "", 200, `{"v":"b"}`)
-	e.want(a, "PUT", user, `{"v":"a2"}`, 204, "")
-	e.want(a, "GET", user, "", 200, `{"v":"a2"}`)
-	e.want(b, "GET", user, "", 200, `{"v":"b"}`)
-	e.want(a, "DELETE", user, "", 204, "")
-	e.want(a, "DELETE", user, "", 204, "")
-	e.want(a, "GET", user, "", 404, "")
-	e.want(b, "GET", user, "", 200, `{"v":"b"}`)
-	e.want(a, "GET", "/v1/keys", "", 200, "{\"keys\":[]}\n")
-	e.want(b, "GET", "/v1/keys", "", 200,
-		"{\"keys\":[{\"key\":\"user:123\",\"contentType\":\"application/json\",\"size\":9,\"games\":1,\"store\":\"local\"}]}\n")
+	e.want("GET", user, "", 200, `{"v":"a"}`)
+	e.want("PUT", user, `{"v":"a2"}`, 204, "")
+	e.want("GET", user, "", 200, `{"v":"a2"}`)
+	e.want("DELETE", user, "", 204, "")
+	e.want("DELETE", user, "", 204, "")
+	e.want("GET", user, "", 404, "")
+	e.want("GET", "/v1/keys/b", "", 200, `{"v":"b"}`)
+	e.want("GET", "/v1/keys", "", 200,
+		"{\"keys\":[{\"key\":\"b\",\"contentType\":\"application/json\",\"size\":9,\"games\":1,\"store\":\"local\"}]}\n")
 }
 
-func TestTokens(t *testing.T) {
+func TestRefusesOtherWebsites(t *testing.T) {
 	e := start(t, t.TempDir())
-	old := e.token("a")
-	e.want(old, "PUT", user, "1", 201, "")
-	fresh := e.token("a")
-	for _, bad := range []string{"", "nope", old} {
-		e.want(bad, "GET", user, "", 401, "")
-		e.want(bad, "PUT", user, "2", 401, "")
+	e.want("PUT", user, "mine", 201, "")
+	own := strings.TrimPrefix(e.web.URL, "http://")
+	_, port, _ := strings.Cut(own, ":")
+	for _, c := range []struct {
+		host, origin, site string
+		status             int
+	}{
+		{own, "", "", 200},
+		{own, "http://" + own, "same-origin", 200},
+		{own, "", "none", 200},
+		{"localhost:" + port, "http://localhost:" + port, "same-origin", 200},
+		{"[::1]:" + port, "", "", 200},
+		{"evil.example", "", "", 403},
+		{"evil.example:" + port, "http://evil.example:" + port, "same-origin", 403},
+		{"127.0.0.1.evil.example:" + port, "", "", 403},
+		{"192.168.1.5:" + port, "", "", 403},
+		{own, "https://evil.example", "", 403},
+		{own, "null", "", 403},
+		{own, "http://127.0.0.1:3000", "same-site", 403},
+		{own, "", "cross-site", 403},
+	} {
+		for _, method := range []string{"GET", "PUT", "DELETE"} {
+			if c.status == 200 && method == "DELETE" {
+				continue
+			}
+			req, _ := http.NewRequest(method, e.web.URL+user, strings.NewReader("mine"))
+			req.Host = c.host
+			if c.origin != "" {
+				req.Header.Set("Origin", c.origin)
+			}
+			if c.site != "" {
+				req.Header.Set("Sec-Fetch-Site", c.site)
+			}
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if res.StatusCode/100 != c.status/100 {
+				t.Errorf("%s %+v: got %d", method, c, res.StatusCode)
+			}
+		}
 	}
-	e.want(fresh, "GET", user, "", 200, "1")
-	if err := e.store.RevokeToken("a"); err != nil {
-		t.Fatal(err)
+	e.want("GET", user, "", 200, "mine")
+	req, _ := http.NewRequest("GET", e.web.URL+"/", nil)
+	req.Host = "evil.example"
+	if res, err := http.DefaultClient.Do(req); err != nil || res.StatusCode != 403 {
+		t.Fatalf("page served to another host name: %v %v", res, err)
 	}
-	e.want(fresh, "GET", user, "", 401, "")
-	e.want("", "GET", user, "", 401, "")
-	if err := e.store.RevokeToken("unknown"); err == nil {
-		t.Fatal("revoked an unknown project")
-	}
-	for _, name := range []string{"index.db", "index.db-wal"} {
-		if b, _ := os.ReadFile(filepath.Join(e.dir, name)); bytes.Contains(b, []byte(fresh)) {
-			t.Fatalf("%s holds the token itself", name)
+	for addr, want := range map[string]bool{
+		"127.0.0.1:1": true, "localhost:1": true, "[::1]:1": true,
+		":1": false, "0.0.0.0:1": false, "[::]:1": false, "192.168.1.5:1": false, "example.com:1": false, "127.0.0.1": false,
+	} {
+		if IsLoopback(addr) != want {
+			t.Errorf("IsLoopback(%q) = %v", addr, !want)
 		}
 	}
 }
 
 func TestRejectsBadRequests(t *testing.T) {
 	e := start(t, t.TempDir())
-	token := e.token("a")
 	for _, key := range []string{".", "..", "%2e%2e", "a%2Fb", "a%20b", "%C3%A9", strings.Repeat("k", 129)} {
-		e.want(token, "PUT", "/v1/keys/"+key, "x", 400, "")
+		e.want("PUT", "/v1/keys/"+key, "x", 400, "")
 	}
-	e.want(token, "PUT", "/v1/keys/"+strings.Repeat("k", 128), "x", 201, "")
-	e.want(token, "PUT", "/v1/keys/big", strings.Repeat("x", MaxValueBytes+1), 413, "")
-	e.want(token, "GET", "/v1/keys/big", "", 404, "")
-	e.want(token, "POST", user, "x", 405, "")
+	e.want("PUT", "/v1/keys/"+strings.Repeat("k", 128), "x", 201, "")
+	e.want("PUT", "/v1/keys/big", strings.Repeat("x", MaxValueBytes+1), 413, "")
+	e.want("GET", "/v1/keys/big", "", 404, "")
+	e.want("POST", user, "x", 405, "")
 }
 
 func TestInterruptedWriteKeepsPreviousValue(t *testing.T) {
 	e := start(t, t.TempDir())
-	token := e.token("a")
-	e.want(token, "PUT", user, "old", 201, "")
-	id, err := e.store.Authenticate(t.Context(), token)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e.want("PUT", user, "old", 201, "")
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	if _, err := e.store.Put(ctx, id, "user:123", "text/plain", make([]byte, 4000), false); err == nil {
+	if _, err := e.store.Put(ctx, "user:123", "text/plain", make([]byte, 4000), false); err == nil {
 		t.Fatal("write outlived its context")
 	}
-	e.want(token, "GET", user, "", 200, "old")
+	e.want("GET", user, "", 200, "old")
 	files, err := os.ReadDir(filepath.Join(e.dir, "games"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("%d game files left, %v", len(files), err)
@@ -165,13 +178,11 @@ func TestInterruptedWriteKeepsPreviousValue(t *testing.T) {
 
 func TestDamagedGames(t *testing.T) {
 	e := start(t, t.TempDir())
-	token := e.token("a")
 	value := make([]byte, 600)
 	rand.New(rand.NewSource(1)).Read(value)
-	e.want(token, "PUT", user, string(value), 201, "")
-	e.want(token, "GET", user, "", 200, string(value))
-	id, _ := e.store.Authenticate(t.Context(), token)
-	found, err := lookup(t.Context(), e.store.db, id, "user:123")
+	e.want("PUT", user, string(value), 201, "")
+	e.want("GET", user, "", 200, string(value))
+	found, err := lookup(t.Context(), e.store.db, "user:123")
 	ids := found.ids
 	if err != nil || len(ids) < 2 {
 		t.Fatalf("%d games, %v", len(ids), err)
@@ -187,20 +198,20 @@ func TestDamagedGames(t *testing.T) {
 	if err := os.WriteFile(path, []byte("1. e4 *\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	e.want(token, "GET", user, "", 500, failure)
+	e.want("GET", user, "", 500, failure)
 	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	e.want(token, "GET", user, "", 200, string(value))
+	e.want("GET", user, "", 200, string(value))
 
 	if err := os.Remove(e.store.gamePath(ids[1])); err != nil {
 		t.Fatal(err)
 	}
-	e.want(token, "GET", user, "", 500, failure)
-	e.want(token, "GET", user+"/games/1", "", 500, failure)
+	e.want("GET", user, "", 500, failure)
+	e.want("GET", user+"/games/1", "", 500, failure)
 
-	e.want(token, "PUT", "/v1/keys/small", "one", 201, "")
-	small, err := lookup(t.Context(), e.store.db, id, "small")
+	e.want("PUT", "/v1/keys/small", "one", 201, "")
+	small, err := lookup(t.Context(), e.store.db, "small")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,18 +222,17 @@ func TestDamagedGames(t *testing.T) {
 	if err := os.WriteFile(e.store.gamePath(small.ids[0]), []byte(other[0]), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	e.want(token, "GET", "/v1/keys/small", "", 500, failure)
+	e.want("GET", "/v1/keys/small", "", 500, failure)
 }
 
 func TestConcurrentWrites(t *testing.T) {
 	e := start(t, t.TempDir())
-	token := e.token("a")
 	var wg sync.WaitGroup
 	statuses := make([]int, 16)
 	for i := range statuses {
 		wg.Go(func() {
-			statuses[i], _, _ = e.do(token, "PUT", user, strings.Repeat(string(rune('a'+i)), 50))
-			if status, body, _ := e.do(token, "GET", user, ""); status != 200 || body != strings.Repeat(body[:1], 50) {
+			statuses[i], _, _ = e.do("PUT", user, strings.Repeat(string(rune('a'+i)), 50))
+			if status, body, _ := e.do("GET", user, ""); status != 200 || body != strings.Repeat(body[:1], 50) {
 				t.Errorf("read %d %q", status, body)
 			}
 		})
@@ -243,11 +253,10 @@ func TestConcurrentWrites(t *testing.T) {
 
 func TestGameTrace(t *testing.T) {
 	e := start(t, t.TempDir())
-	token := e.token("a")
-	e.want(token, "PUT", user, strings.Repeat("chess", 100), 201, "")
+	e.want("PUT", user, strings.Repeat("chess", 100), 201, "")
 	var bits strings.Builder
 	for n, games := 1, 1; n <= games; n++ {
-		status, body, _ := e.do(token, "GET", user+"/games/"+string(rune('0'+n)), "")
+		status, body, _ := e.do("GET", user+"/games/"+string(rune('0'+n)), "")
 		var g struct {
 			Games, BitOffset int
 			PGN              string
@@ -268,14 +277,13 @@ func TestGameTrace(t *testing.T) {
 	if want := "01000011010001000100001000110001" + strings.Repeat("0", 55) + "111110100"; !strings.HasPrefix(bits.String(), want) {
 		t.Fatalf("stream starts %s", bits.String()[:96])
 	}
-	e.want(token, "GET", user+"/games/0", "", 404, "")
-	e.want(token, "GET", user+"/games/x", "", 400, "")
+	e.want("GET", user+"/games/0", "", 404, "")
+	e.want("GET", user+"/games/x", "", 400, "")
 }
 
 func TestBackupRestores(t *testing.T) {
 	e := start(t, t.TempDir())
-	token := e.token("a")
-	e.want(token, "PUT", user, "kept", 201, "")
+	e.want("PUT", user, "kept", 201, "")
 	dest := filepath.Join(t.TempDir(), "backup")
 	if err := e.store.Backup(dest); err != nil {
 		t.Fatal(err)
@@ -283,13 +291,13 @@ func TestBackupRestores(t *testing.T) {
 	if err := e.store.Backup(dest); err == nil {
 		t.Fatal("overwrote a backup")
 	}
-	start(t, dest).want(token, "GET", user, "", 200, "kept")
+	start(t, dest).want("GET", user, "", 200, "kept")
 }
 
 func TestWebUI(t *testing.T) {
 	e := start(t, t.TempDir())
 	for _, path := range []string{"/", "/app.js", "/style.css", "/icon.svg"} {
-		e.want("", "GET", path, "", 200, "")
+		e.want("GET", path, "", 200, "")
 	}
-	e.want("", "GET", "/missing", "", 404, "")
+	e.want("GET", "/missing", "", 404, "")
 }

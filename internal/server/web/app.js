@@ -5,9 +5,8 @@ const GLYPHS = { k: '\u265A', q: '\u265B', r: '\u265C', b: '\u265D', n: '\u265E'
 const NAMES = { k: 'king', q: 'queen', r: 'rook', b: 'bishop', n: 'knight', p: 'pawn' };
 const START = 'rnbqkbnr' + 'p'.repeat(8) + ' '.repeat(32) + 'P'.repeat(8) + 'RNBQKBNR';
 
-let token = '';
-let session = null; // AbortControllers: a superseded one marks its responses as stale
-let valueLoad = null;
+const page = new AbortController(); // for requests that nothing supersedes
+let valueLoad = null; // AbortControllers: a superseded one marks its responses as stale
 let gameLoad = null;
 let keys = [];
 let lichess = null; // {connected, user}, or null while unknown
@@ -40,7 +39,6 @@ async function api(path, signal, options = {}) {
       signal,
       cache: 'no-store',
       redirect: 'error',
-      headers: { ...options.headers, Authorization: 'Bearer ' + token },
     });
   } catch (err) {
     if (signal.aborted) throw err;
@@ -48,21 +46,18 @@ async function api(path, signal, options = {}) {
   }
   if (res.ok) return res;
   const body = await res.json().catch(() => ({}));
-  const err = new Error(body.error || `The server returned status ${res.status}.`);
-  err.status = res.status;
-  throw err;
+  throw new Error(body.error || `The server returned status ${res.status}.`);
 }
 
-// Reports a failure unless the request was superseded. A 401 always ends the session.
+// Reports a failure unless the request was superseded.
 function fail(err, signal, report = message => say(message, true)) {
   if (signal.aborted) return;
-  if (err.status === 401) disconnect('Token rejected. It may be mistyped or revoked.', true);
-  else report(err.message);
+  report(err.message);
 }
 
 const keyPath = key => 'keys/' + encodeURIComponent(key);
 
-// ---- Session and key list ----
+// ---- Key list ----
 
 async function loadKeys(signal) {
   const res = await api('keys', signal);
@@ -107,7 +102,7 @@ function renderLichess() {
 }
 
 $('lichess-connect').addEventListener('click', async () => {
-  const { signal } = session;
+  const { signal } = page;
   $('lichess-connect').disabled = true;
   try {
     const { url } = await (await api('lichess', signal, { method: 'POST' })).json();
@@ -127,8 +122,8 @@ $('lichess-connect').addEventListener('click', async () => {
 
 // Returning from the Lichess tab shows the new state.
 window.addEventListener('focus', async () => {
-  if ($('lichess-link').hidden || !token) return;
-  const { signal } = session;
+  if ($('lichess-link').hidden) return;
+  const { signal } = page;
   try {
     const { connected, user } = await (await api('lichess', signal)).json();
     signal.throwIfAborted();
@@ -143,7 +138,7 @@ window.addEventListener('focus', async () => {
 
 $('lichess-disconnect').addEventListener('click', async () => {
   if (!confirm('Disconnect Lichess? Values stored there stay in your account, but cannot be opened until you reconnect.')) return;
-  const { signal } = session;
+  const { signal } = page;
   $('lichess-disconnect').disabled = true;
   try {
     await api('lichess', signal, { method: 'DELETE' });
@@ -157,49 +152,8 @@ $('lichess-disconnect').addEventListener('click', async () => {
   }
 });
 
-$('connect').addEventListener('submit', async event => {
-  event.preventDefault();
-  const button = event.submitter ?? $('connect').querySelector('button');
-  const candidate = $('token').value.trim();
-  if (!/^[\x21-\x7e]+$/.test(candidate)) return say('That token contains invalid characters.', true);
-  token = candidate;
-  session = new AbortController();
-  const { signal } = session;
-  button.disabled = true;
-  say('Connecting.');
-  try {
-    await loadKeys(signal);
-    await loadLichess(signal);
-    $('token').value = '';
-    $('connect').hidden = true;
-    $('workspace').hidden = $('disconnect').hidden = false;
-    $('new').focus();
-    say(`Connected. ${plural(keys.length, 'key')}.`);
-  } catch (err) {
-    fail(err, signal);
-  } finally {
-    button.disabled = false;
-  }
-});
-
-function disconnect(message, isError = false) {
-  session?.abort();
-  token = '';
-  keys = [];
-  lichess = null;
-  closeValue();
-  renderKeys();
-  if ($('editor').open) $('editor').close();
-  $('editor-form').reset();
-  $('connect').hidden = false;
-  $('workspace').hidden = $('disconnect').hidden = true;
-  $('token').focus();
-  say(message, isError);
-}
-$('disconnect').addEventListener('click', () => disconnect('Signed out.'));
-
 $('refresh').addEventListener('click', async () => {
-  const { signal } = session;
+  const { signal } = page;
   $('refresh').disabled = true;
   try {
     await loadKeys(signal);
@@ -299,7 +253,7 @@ $('delete').addEventListener('click', async () => {
   if (!confirm(`Delete "${key}"? This cannot be undone here. ${current.store === 'lichess'
     ? 'Its chapters are deleted from Lichess, and the empty study is kept for reuse.'
     : 'Its PGN files stay on the server.'}`)) return;
-  const { signal } = session;
+  const { signal } = page;
   $('delete').disabled = true;
   if (current.store === 'lichess') say(`Deleting ${key} from Lichess.`);
   try {
@@ -364,7 +318,7 @@ $('editor').addEventListener('cancel', event => { if (saving) event.preventDefau
 $('editor-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (saving) return;
-  const { signal } = session;
+  const { signal } = page;
   const showError = message => { $('editor-error').textContent = message; };
   showError('');
   const key = $('key').value;
@@ -596,3 +550,12 @@ $('copy-pgn').addEventListener('click', async () => {
     say('Copying is blocked by the browser. Use Download instead.', true);
   }
 });
+
+// ---- Start ----
+
+try {
+  await loadKeys(page.signal);
+  await loadLichess(page.signal);
+} catch (err) {
+  fail(err, page.signal);
+}
