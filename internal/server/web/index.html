@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chess_DB</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+  <header class="bar">
+    <h1>Chess_DB</h1>
+    <button type="button" id="disconnect" hidden>Disconnect</button>
+  </header>
+  <p id="status" role="status"></p>
+
+  <main>
+    <!-- The token input has no name, so it can never be submitted into a URL. -->
+    <form id="connect" class="panel">
+      <label for="token">Project token</label>
+      <div class="row">
+        <input id="token" type="password" autocomplete="off" spellcheck="false" required aria-describedby="token-hint">
+        <button class="primary">Connect</button>
+      </div>
+      <p id="token-hint" class="hint">Kept in memory for this page only. Reloading the page disconnects.</p>
+    </form>
+
+    <div id="workspace" hidden>
+      <section class="panel keys" aria-labelledby="keys-title">
+        <div class="bar">
+          <h2 id="keys-title">Keys</h2>
+          <div class="row">
+            <button type="button" id="refresh">Refresh</button>
+            <button type="button" id="new" class="primary">New value</button>
+          </div>
+        </div>
+        <p id="empty" class="hint" hidden>No keys yet. Use New value to store one.</p>
+        <ul id="key-list"></ul>
+      </section>
+
+      <div class="detail">
+        <p id="placeholder" class="hint">Select a key to see its value and games.</p>
+
+        <section id="value" class="panel" aria-labelledby="value-title" hidden>
+          <div class="bar">
+            <h2 id="value-title" tabindex="-1"></h2>
+            <div class="row">
+              <button type="button" id="download">Download</button>
+              <button type="button" id="replace">Replace</button>
+              <button type="button" id="delete" class="danger">Delete</button>
+            </div>
+          </div>
+          <p id="value-meta" class="hint"></p>
+          <pre id="value-body" tabindex="0" role="region" aria-label="Value"></pre>
+        </section>
+
+        <section id="replay" class="panel" aria-labelledby="replay-title" hidden>
+          <div class="bar">
+            <h2 id="replay-title">Replay</h2>
+            <label id="game-pick">Game <select id="game"></select></label>
+          </div>
+          <div id="replay-body" class="replay">
+            <div>
+              <div id="board" role="img" aria-describedby="board-text"></div>
+              <p id="board-text" class="sr-only"></p>
+              <input id="ply" type="range" min="0" value="0" aria-label="Half-move">
+              <div class="controls">
+                <button type="button" id="first">First</button>
+                <button type="button" id="prev">Previous</button>
+                <button type="button" id="next">Next</button>
+                <button type="button" id="last">Last</button>
+              </div>
+            </div>
+            <div>
+              <h3 id="move-title" aria-live="polite"></h3>
+              <dl id="facts"></dl>
+              <div id="segments"></div>
+              <h3 id="moves-title">Moves</h3>
+              <ol id="moves" aria-labelledby="moves-title"></ol>
+            </div>
+          </div>
+          <details>
+            <summary>PGN</summary>
+            <div class="row">
+              <button type="button" id="copy-pgn">Copy</button>
+              <button type="button" id="download-pgn">Download</button>
+            </div>
+            <pre id="pgn" tabindex="0" role="region" aria-label="PGN text"></pre>
+          </details>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form id="editor-form">
+      <h2 id="editor-title"></h2>
+      <p class="notice">Stored games are not private. Anyone with the moves can recover the value, so use non-sensitive data only.</p>
+      <label for="key">Key</label>
+      <input id="key" required maxlength="128" pattern="(?!\.{1,2}$)[A-Za-z0-9._:\-]{1,128}" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="key-hint">
+      <p id="key-hint" class="hint">1 to 128 letters, digits, or . _ : -</p>
+      <fieldset>
+        <legend>Source</legend>
+        <label><input type="radio" name="source" id="from-text" checked> Text</label>
+        <label><input type="radio" name="source" id="from-file"> File</label>
+      </fieldset>
+      <div id="text-field">
+        <label for="text">Value</label>
+        <textarea id="text" rows="7" spellcheck="false" aria-describedby="text-hint"></textarea>
+        <p id="text-hint" class="hint">Line endings are saved as LF. Use a file to keep bytes exact.</p>
+      </div>
+      <div id="file-field" hidden>
+        <label for="file">File, up to 64 KiB</label>
+        <input id="file" type="file">
+      </div>
+      <label for="type">Content type</label>
+      <input id="type" required list="types" autocomplete="off" spellcheck="false" autocapitalize="off">
+      <datalist id="types">
+        <option value="application/json"></option>
+        <option value="text/plain; charset=utf-8"></option>
+        <option value="application/octet-stream"></option>
+      </datalist>
+      <p id="editor-error" class="error" role="alert"></p>
+      <div class="row end">
+        <button type="button" id="cancel">Cancel</button>
+        <button id="save" class="primary">Store</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
