@@ -63,7 +63,7 @@ func run(args []string) error {
 		return check(flags.Arg(0), os.Stdout)
 	case "serve":
 		data := flags.String("data", "data", "")
-		addr := flags.String("addr", "127.0.0.1:8080", "")
+		addr := flags.String("addr", "127.0.0.1:8497", "")
 		cert := flags.String("tls-cert", "", "")
 		key := flags.String("tls-key", "", "")
 		lichess := flags.String("lichess", lichessURL, "")

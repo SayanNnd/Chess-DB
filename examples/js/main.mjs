@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { Client } from '../../sdk/js/chessdb.mjs';
 
-const { CHESSDB_URL = 'http://127.0.0.1:8080', CHESSDB_TOKEN } = process.env;
+const { CHESSDB_URL = 'http://127.0.0.1:8497', CHESSDB_TOKEN } = process.env;
 if (!CHESSDB_TOKEN) throw new Error('set CHESSDB_TOKEN to a project token');
 const db = new Client(CHESSDB_URL, CHESSDB_TOKEN);
 

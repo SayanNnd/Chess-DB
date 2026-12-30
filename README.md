@@ -30,9 +30,9 @@ go run ./cmd/chessdb token issue demo
 go run ./cmd/chessdb serve
 ```
 
-Open <http://127.0.0.1:8080> and connect with the token that the first command printed. In the web UI you can store, open, replace and delete values, and replay each game to see which bits every move carries.
+Open <http://127.0.0.1:8497> and connect with the token that the first command printed. In the web UI you can store, open, replace and delete values, and replay each game to see which bits every move carries.
 
-Data goes to `./data`; choose another place with `-data DIR`.
+Data goes to `./data`; choose another place with `-data DIR`. If another app's page appears at that address, your browser cached it for that port; start the server with a different one, such as `-addr 127.0.0.1:8498`.
 
 `chessdb` below means `go run ./cmd/chessdb`, or the binary from `go build ./cmd/chessdb`.
 
