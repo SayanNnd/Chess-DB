@@ -1,4 +1,4 @@
-// Package chessdb is a minimal client for the Chess_DB HTTP API.
+// Package chessdb is a minimal client for the Chess-DB HTTP API.
 package chessdb
 
 import (

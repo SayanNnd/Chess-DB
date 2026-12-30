@@ -1,14 +1,12 @@
-# Chess_DB
+# Chess-DB
 
-A self-hosted key-value store that saves every value as legal chess games. You send bytes over HTTP, and the server writes them as PGN files on your disk. Replaying the moves gives back the exact bytes.
+A self-hosted key-value store that saves every value as legal chess games. You send bytes over HTTP, and the server stores the games in private studies on your own Lichess account, or as PGN files on your disk. Replaying the moves gives back the exact bytes.
 
-It is an experiment, not a serious database. Games are not private: anyone with the moves can recover the value. Store only non-sensitive data and keep your original files.
+It is a toy experiment for one person on their own computer, not a serious database. Games are not encrypted: anyone with the moves can recover the value. Store only non-sensitive data and keep your original files.
 
 ## Status
 
-Working: the encoder and decoder, a command line tool, the HTTP server, the web UI, and Go, JavaScript and Python clients.
-
-**Storage is local only. Nothing is saved to Chess.com or any other chess site**, and there is no account linking. See [Goal: linked accounts](#goal-linked-accounts).
+Working: the encoder and decoder, a command line tool, the HTTP server, the web UI, and Go, JavaScript and Python clients. Lichess storage has been tested only against a fake Lichess server so far, not the real site.
 
 ## How the encoding works
 
@@ -42,7 +40,19 @@ Data goes to `./data`; choose another place with `-data DIR`.
 
 Outside localhost the server requires HTTPS: `chessdb serve -addr 0.0.0.0:8443 -tls-cert cert.pem -tls-key key.pem`.
 
-`chessdb backup NEW_DIR` copies the index and the games. To restore, pass that directory to `-data`. Games alone cannot recover project names or keys.
+`chessdb backup NEW_DIR` copies the index and the games. It leaves out the Lichess login and does not download values stored there. To restore, pass that directory to `-data`. Games alone cannot recover project names or keys.
+
+## Lichess storage
+
+In the web UI, choose **Connect Lichess**, open the link, and approve access on Lichess. New values then go to your account; without a connection they stay on disk. Each write can also choose: **Store in** in the UI, or `?store=lichess` and `?store=local` in the API.
+
+- A value becomes the chapters of one private study named "Chess-DB data". The local index remembers which study and chapters belong to each key, so keep the data directory.
+- Reading downloads the study, replays the games, and checks the result. A replacement is uploaded and read back before the old value is removed, so a failed write keeps the old value.
+- The app asks only for the `study:read` and `study:write` permissions, and never for your password. The access token stays on the server: encrypted for your Windows account, or in an owner-only file on other systems. **Disconnect Lichess** revokes it.
+- It touches only studies it created, and in them only its own chapters. Lichess has no API to delete a study, so deleting a value leaves an empty study, which the next write reuses. You can delete it on Lichess.
+- Limits: 4 KiB per value (about 44 games; very repetitive data may need more than the 60 games allowed and is refused). [Lichess allows](https://github.com/lichess-org/lila/blob/master/modules/web/src/main/Limiters.scala) about 30 new studies and 1,000 imported chapters per day. Requests go one at a time, and after a rate limit reply the app waits a full minute.
+
+Lichess has not approved this use. The copy of its terms we could read, [published on Steam in 2023](https://store.steampowered.com//eula/2373460_eula_0), neither allows nor forbids storing data in studies, and lets Lichess limit or close accounts. Keep it small, and expect that it may stop working.
 
 ## Command line
 
@@ -52,21 +62,24 @@ chessdb decode games.pgn recovered.bin
 chessdb check games.pgn
 ```
 
-`encode` and `decode` never overwrite an existing file, and `decode` writes only after the checksum passes. `check` reads a PGN from any source, confirms that it parses, and says whether it holds a Chess_DB value. It stores nothing.
+`encode` and `decode` never overwrite an existing file, and `decode` writes only after the checksum passes. `check` reads a PGN from any source, confirms that it parses, and says whether it holds a Chess-DB value. It stores nothing.
 
 ## HTTP API
 
-Send `Authorization: Bearer TOKEN` with every request. The token selects the project. Keys match `[A-Za-z0-9._:-]{1,128}`, except `.` and `..`. Values are at most 64 KiB.
+Send `Authorization: Bearer TOKEN` with every request. The token selects the project. Keys match `[A-Za-z0-9._:-]{1,128}`, except `.` and `..`. Values are at most 64 KiB on disk and 4 KiB on Lichess.
 
 | Request | Result |
 | --- | --- |
-| `PUT /v1/keys/{key}` | Stores the raw body and its `Content-Type`. `201` when created, `204` when replaced. |
+| `PUT /v1/keys/{key}` | Stores the raw body and its `Content-Type`. `201` when created, `204` when replaced. `?store=lichess` or `?store=local` picks the place; the default is Lichess when connected. |
 | `GET /v1/keys/{key}` | Returns the bytes and content type. `404` if unknown. |
-| `DELETE /v1/keys/{key}` | `204`, also if unknown. The PGN files stay on disk. |
-| `GET /v1/keys` | `{"keys":[{"key","contentType","size","games"}]}` |
+| `DELETE /v1/keys/{key}` | `204`, also if unknown. Local PGN files stay on disk; Lichess chapters are deleted. |
+| `GET /v1/keys` | `{"keys":[{"key","contentType","size","games","store","url"}]}`; `url` is the Lichess study |
 | `GET /v1/keys/{key}/games/{n}` | Game `n`, from 1: `{"key","game","games","bitOffset","result","pgn","moves":[{"uci","san","legal","bits"}]}` |
+| `GET /v1/lichess` | `{"connected","user","maxBytes"}` |
+| `POST /v1/lichess` | Starts a login: `{"url"}`. Open it in the same browser. |
+| `DELETE /v1/lichess` | Revokes the Lichess token and forgets it. |
 
-Errors are `{"error":"message"}`: `400` malformed key, `401` missing, invalid or revoked token, `413` value too large, `500` a stored game is missing or corrupt. Partial data is never returned.
+Errors are `{"error":"message"}`: `400` malformed key, `401` missing, invalid or revoked token, `409` Lichess account not connected, `413` value too large, `500` a stored game is missing or corrupt, `502` Lichess failed or refused, `503` Lichess rate limit. Partial data is never returned.
 
 ## Clients
 
@@ -85,18 +98,16 @@ go test ./...
 go test ./codec -run xx -fuzz FuzzRoundTrip -fuzztime 30s
 ```
 
-They cover round trips, damaged PGN files, restarts, interrupted and concurrent writes, tokens, and backups. The web UI and the clients have no automated tests in this repository.
+They cover round trips, damaged PGN files, restarts, interrupted and concurrent writes, tokens, backups, and Lichess storage against a fake Lichess server (login, partial imports, failed replacements, rate limits, revoked access, altered games). The web UI and the clients have no automated tests in this repository.
 
 ## Limits
 
 - Speed is bound by legal move generation. A 64 KiB value took about 13 seconds to write and 4 to read on one laptop; small values take milliseconds.
-- Replaced and deleted values leave their PGN files in `data/games`, so the directory only grows.
+- Replaced and deleted local values leave their PGN files in `data/games`, so the directory only grows.
 - There is no create-only write. The last write wins.
 
-## Goal: linked accounts
+## Why not Chess.com
 
-The intended direction is a hosted site where people connect their own chess account and manage their data there. None of it exists yet.
+Its [public API](https://www.chess.com/news/view/published-data-api) is read-only, and its [rules](https://www.chess.com/legal/fair-play) require every move to be your own. This project does not write there.
 
-The constraint is policy. As checked on 30 December 2026, Chess.com's [Fair Play Policy](https://www.chess.com/legal/fair-play) requires every move to be your own and bans manipulated games, its [User Agreement](https://www.chess.com/legal/user-agreement) bans bots, and its [public API](https://www.chess.com/news/view/published-data-api) is read-only. This project will not write games to a chess site without that site's permission, and will never ask for a chess account password or session cookie.
-
-Not affiliated with Chess.com.
+Not affiliated with Lichess or Chess.com.

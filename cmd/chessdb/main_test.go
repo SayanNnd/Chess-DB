@@ -16,8 +16,8 @@ func TestCheck(t *testing.T) {
 	}
 	for _, tc := range []struct{ pgn, want string }{
 		{"[Event \"Live Chess\"]\n[Site \"Chess.com\"]\n\n1. e4 {[%clk 0:09:59.9]} 1... e5 {[%clk 0:09:58]} 2. Nf3 {[%clk 0:09:57]} 1-0\n",
-			"parsed: 1 game(s), 3 half-moves, all legal\nChess_DB value: no ("},
-		{encoded[0], "Chess_DB value: yes, 2 bytes\n"},
+			"parsed: 1 game(s), 3 half-moves, all legal\nChess-DB value: no ("},
+		{encoded[0], "Chess-DB value: yes, 2 bytes\n"},
 		{"1. e4 e5 2. Ke3 *", ""},
 	} {
 		path := filepath.Join(t.TempDir(), "game.pgn")

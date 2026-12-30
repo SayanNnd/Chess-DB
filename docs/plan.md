@@ -1,4 +1,4 @@
-# Chess_DB build plan
+# Chess-DB build plan
 
 Build a self-hosted Go key-value service that other projects can use over HTTP. Each project gets its own keys. Chess moves carry the values, and a local index maps each key to its games.
 

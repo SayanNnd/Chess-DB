@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"path"
 	"regexp"
@@ -38,6 +39,10 @@ func NewHandler(store *Store) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(web))
 	mux.HandleFunc("GET /v1/keys", h.auth(h.list))
+	mux.HandleFunc("GET /v1/lichess", h.auth(h.lichessStatus))
+	mux.HandleFunc("POST /v1/lichess", h.auth(h.lichessConnect))
+	mux.HandleFunc("DELETE /v1/lichess", h.auth(h.lichessDisconnect))
+	mux.HandleFunc("GET "+callbackPath, h.lichessCallback)
 	mux.HandleFunc("PUT /v1/keys/{key}", h.keyed(h.put))
 	mux.HandleFunc("GET /v1/keys/{key}", h.keyed(h.get))
 	mux.HandleFunc("DELETE /v1/keys/{key}", h.keyed(h.delete))
@@ -103,7 +108,22 @@ func (h handler) keyed(next func(http.ResponseWriter, *http.Request, int64, stri
 
 func internal(w http.ResponseWriter, action string, err error) {
 	log.Printf("%s: %v", action, err)
-	fail(w, http.StatusInternalServerError, "internal error")
+	if !explained(w, err) {
+		fail(w, http.StatusInternalServerError, "internal error")
+	}
+}
+
+// explained answers with an error that is meant for the client.
+func explained(w http.ResponseWriter, err error) bool {
+	var e *Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	if e == errRateLimited {
+		w.Header().Set("Retry-After", "60")
+	}
+	fail(w, e.Status, e.Message)
+	return true
 }
 
 func readFailed(w http.ResponseWriter, err error) {
@@ -111,11 +131,25 @@ func readFailed(w http.ResponseWriter, err error) {
 		fail(w, http.StatusNotFound, "not found")
 		return
 	}
+	if explained(w, err) {
+		return
+	}
 	log.Printf("read value: %v", err)
 	fail(w, http.StatusInternalServerError, "stored games are missing or corrupt")
 }
 
 func (h handler) put(w http.ResponseWriter, r *http.Request, project int64, key string) {
+	target := r.URL.Query().Get("store")
+	if target == "" {
+		target = "local"
+		if _, err := h.store.lichess.account(project); !errors.Is(err, errNotConnected) {
+			target = "lichess"
+		}
+	}
+	if target != "local" && target != "lichess" {
+		fail(w, http.StatusBadRequest, "store must be local or lichess")
+		return
+	}
 	value, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxValueBytes))
 	if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
 		fail(w, http.StatusRequestEntityTooLarge, "value exceeds "+strconv.Itoa(MaxValueBytes)+" bytes")
@@ -129,7 +163,7 @@ func (h handler) put(w http.ResponseWriter, r *http.Request, project int64, key 
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	created, err := h.store.Put(r.Context(), project, key, contentType, value)
+	created, err := h.store.Put(r.Context(), project, key, contentType, value, target == "lichess")
 	if err != nil {
 		internal(w, "store value", err)
 		return
@@ -175,7 +209,7 @@ func (h handler) game(w http.ResponseWriter, r *http.Request, project int64, key
 		fail(w, http.StatusBadRequest, "game must be a number")
 		return
 	}
-	trace, pgn, err := h.store.Game(r.Context(), project, key, n)
+	trace, err := h.store.Game(r.Context(), project, key, n)
 	if err != nil {
 		readFailed(w, err)
 		return
@@ -188,5 +222,80 @@ func (h handler) game(w http.ResponseWriter, r *http.Request, project int64, key
 		Result    string       `json:"result"`
 		PGN       string       `json:"pgn"`
 		Moves     []codec.Move `json:"moves"`
-	}{key, n, trace.Games, trace.BitOffset, trace.Result, pgn, trace.Moves})
+	}{key, n, trace.Games, trace.BitOffset, trace.Result, trace.PGN, trace.Moves})
+}
+
+const callbackPath = "/lichess/callback"
+
+func (h handler) lichessStatus(w http.ResponseWriter, r *http.Request, project int64) {
+	a, err := h.store.lichess.account(project)
+	if err != nil && !errors.Is(err, errNotConnected) {
+		internal(w, "read Lichess account", err)
+		return
+	}
+	reply(w, http.StatusOK, map[string]any{"connected": err == nil, "user": a.User, "maxBytes": MaxLichessBytes})
+}
+
+func (h handler) lichessConnect(w http.ResponseWriter, r *http.Request, project int64) {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	state, link := h.store.lichess.startLogin(project, scheme+"://"+r.Host+callbackPath)
+	// The cookie ties the login to this browser, so a forwarded link cannot
+	// attach someone else's Lichess account.
+	http.SetCookie(w, &http.Cookie{Name: "lichess_state", Value: state, Path: callbackPath, MaxAge: 600,
+		HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteLaxMode})
+	reply(w, http.StatusOK, map[string]string{"url": link})
+}
+
+func (h handler) lichessDisconnect(w http.ResponseWriter, r *http.Request, project int64) {
+	if err := h.store.lichess.disconnect(r.Context(), project); err != nil {
+		internal(w, "disconnect Lichess", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h handler) lichessCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	http.SetCookie(w, &http.Cookie{Name: "lichess_state", Path: callbackPath, MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	query := r.URL.Query()
+	state := query.Get("state")
+	cookie, err := r.Cookie("lichess_state")
+	if err != nil || state == "" || cookie.Value != state {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, "This login does not match the one you started. Go back to Chess-DB and connect again.\n")
+		return
+	}
+	login, ok := h.store.lichess.takeLogin(state)
+	if !ok {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, "This login has expired. Go back to Chess-DB and connect again.\n")
+		return
+	}
+	if query.Get("code") == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, "Lichess was not connected. You can close this tab.\n")
+		return
+	}
+	if err := h.store.lichess.finishLogin(r.Context(), login, query.Get("code")); err != nil {
+		log.Printf("connect Lichess: %v", err)
+		w.WriteHeader(http.StatusBadGateway)
+		io.WriteString(w, "Lichess did not complete the login. Go back to Chess-DB and connect again.\n")
+		return
+	}
+	io.WriteString(w, "Lichess is connected. You can close this tab and return to Chess-DB.\n")
+}
+
+func isLoopbackHost(host string) bool {
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
+}
+
+// IsLoopback reports whether a listen address is reachable only from this machine.
+func IsLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	return err == nil && isLoopbackHost(host)
 }

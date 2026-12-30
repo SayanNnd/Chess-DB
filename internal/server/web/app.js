@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-const MAX_BYTES = 64 * 1024;
+const MAX_BYTES = { local: 64 * 1024, lichess: 4 * 1024 };
 const FILES = 'abcdefgh';
 const GLYPHS = { k: '\u265A', q: '\u265B', r: '\u265C', b: '\u265D', n: '\u265E', p: '\u265F' };
 const NAMES = { k: 'king', q: 'queen', r: 'rook', b: 'bishop', n: 'knight', p: 'pawn' };
@@ -10,6 +10,7 @@ let session = null; // AbortControllers: a superseded one marks its responses as
 let valueLoad = null;
 let gameLoad = null;
 let keys = [];
+let lichess = null; // {connected, user}, or null while unknown
 let current = null; // {key, contentType, bytes, text}; bytes is null until loaded
 let game = null;
 let positions = [];
@@ -34,7 +35,7 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 async function api(path, signal, options = {}) {
   let res;
   try {
-    res = await fetch('/v1/keys' + path, {
+    res = await fetch('/v1/' + path, {
       ...options,
       signal,
       cache: 'no-store',
@@ -59,12 +60,12 @@ function fail(err, signal, report = message => say(message, true)) {
   else report(err.message);
 }
 
-const keyPath = key => '/' + encodeURIComponent(key);
+const keyPath = key => 'keys/' + encodeURIComponent(key);
 
 // ---- Session and key list ----
 
 async function loadKeys(signal) {
-  const res = await api('', signal);
+  const res = await api('keys', signal);
   const body = await res.json();
   signal.throwIfAborted();
   keys = body.keys ?? [];
@@ -76,7 +77,7 @@ function renderKeys() {
   $('key-list').replaceChildren(...keys.map(item => {
     const button = el('button', item.key);
     button.type = 'button';
-    button.append(el('small', `${plural(item.size, 'byte')}, ${plural(item.games, 'game')}`));
+    button.append(el('small', `${plural(item.size, 'byte')}, ${plural(item.games, 'game')}, ${item.store === 'lichess' ? 'Lichess' : 'local'}`));
     if (item.key === current?.key) button.setAttribute('aria-current', 'true');
     button.addEventListener('click', () => openValue(item.key));
     const li = el('li');
@@ -84,6 +85,77 @@ function renderKeys() {
     return li;
   }));
 }
+
+// ---- Lichess account ----
+
+async function loadLichess(signal) {
+  const res = await api('lichess', signal);
+  const body = await res.json();
+  signal.throwIfAborted();
+  lichess = body;
+  renderLichess();
+}
+
+function renderLichess() {
+  const connected = Boolean(lichess?.connected);
+  $('lichess-state').textContent = !lichess ? 'Status unknown. Use Refresh.' : connected
+    ? `Connected as ${lichess.user}. New values go to private studies on that account.`
+    : 'Not connected. Values are saved as files on this server.';
+  $('lichess-connect').hidden = !lichess || connected;
+  $('lichess-disconnect').hidden = !connected;
+  $('lichess-link').hidden = true;
+}
+
+$('lichess-connect').addEventListener('click', async () => {
+  const { signal } = session;
+  $('lichess-connect').disabled = true;
+  try {
+    const { url } = await (await api('lichess', signal, { method: 'POST' })).json();
+    signal.throwIfAborted();
+    // A link, because browsers may block a tab opened after a request.
+    $('lichess-link').href = url;
+    $('lichess-link').hidden = false;
+    $('lichess-connect').hidden = true;
+    $('lichess-link').focus();
+    say('Approve access on Lichess, then come back to this tab.');
+  } catch (err) {
+    fail(err, signal);
+  } finally {
+    $('lichess-connect').disabled = false;
+  }
+});
+
+// Returning from the Lichess tab shows the new state.
+window.addEventListener('focus', async () => {
+  if ($('lichess-link').hidden || !token) return;
+  const { signal } = session;
+  try {
+    const { connected, user } = await (await api('lichess', signal)).json();
+    signal.throwIfAborted();
+    if (!connected) return;
+    lichess = { connected, user };
+    renderLichess();
+    say(`Lichess connected as ${user}.`);
+  } catch (err) {
+    fail(err, signal);
+  }
+});
+
+$('lichess-disconnect').addEventListener('click', async () => {
+  if (!confirm('Disconnect Lichess? Values stored there stay in your account, but cannot be opened until you reconnect.')) return;
+  const { signal } = session;
+  $('lichess-disconnect').disabled = true;
+  try {
+    await api('lichess', signal, { method: 'DELETE' });
+    await loadLichess(signal);
+    say('Lichess disconnected and its access revoked.');
+    $('lichess-connect').focus();
+  } catch (err) {
+    fail(err, signal);
+  } finally {
+    $('lichess-disconnect').disabled = false;
+  }
+});
 
 $('connect').addEventListener('submit', async event => {
   event.preventDefault();
@@ -97,6 +169,7 @@ $('connect').addEventListener('submit', async event => {
   say('Connecting.');
   try {
     await loadKeys(signal);
+    await loadLichess(signal);
     $('token').value = '';
     $('connect').hidden = true;
     $('workspace').hidden = $('disconnect').hidden = false;
@@ -113,6 +186,7 @@ function disconnect(message, isError = false) {
   session?.abort();
   token = '';
   keys = [];
+  lichess = null;
   closeValue();
   renderKeys();
   if ($('editor').open) $('editor').close();
@@ -122,13 +196,14 @@ function disconnect(message, isError = false) {
   $('token').focus();
   say(message, isError);
 }
-$('disconnect').addEventListener('click', () => disconnect('Disconnected.'));
+$('disconnect').addEventListener('click', () => disconnect('Signed out.'));
 
 $('refresh').addEventListener('click', async () => {
   const { signal } = session;
   $('refresh').disabled = true;
   try {
     await loadKeys(signal);
+    await loadLichess(signal);
     say(`Refreshed. ${plural(keys.length, 'key')}.`);
   } catch (err) {
     fail(err, signal);
@@ -154,7 +229,8 @@ async function openValue(key) {
   closeValue();
   valueLoad = new AbortController();
   const { signal } = valueLoad;
-  current = { key, contentType: '', bytes: null, text: null };
+  const item = keys.find(item => item.key === key);
+  current = { key, contentType: '', bytes: null, text: null, store: item?.store };
   for (const button of $('key-list').querySelectorAll('button')) {
     button.toggleAttribute('aria-current', false);
     if (button.firstChild.data === key) button.setAttribute('aria-current', 'true');
@@ -163,7 +239,11 @@ async function openValue(key) {
   $('value').hidden = false;
   $('value-title').textContent = key;
   $('value-body').hidden = $('download').disabled = $('replace').disabled = true;
-  $('value-meta').textContent = 'Loading.';
+  const remote = current.store === 'lichess';
+  $('value-store').textContent = remote ? 'in a private study on Lichess.' : 'in files on this server.';
+  $('value-link').hidden = !remote;
+  if (remote) $('value-link').href = item.url;
+  $('value-meta').textContent = remote ? 'Fetching the games from Lichess and decoding them.' : 'Loading.';
   try {
     const res = await api(keyPath(key), signal);
     const bytes = new Uint8Array(await res.arrayBuffer());
@@ -216,9 +296,12 @@ $('download').addEventListener('click', () => download(current.bytes, current.ke
 
 $('delete').addEventListener('click', async () => {
   const { key } = current;
-  if (!confirm(`Delete "${key}"? This cannot be undone here. Its PGN files stay on the server.`)) return;
+  if (!confirm(`Delete "${key}"? This cannot be undone here. ${current.store === 'lichess'
+    ? 'Its chapters are deleted from Lichess, and the empty study is kept for reuse.'
+    : 'Its PGN files stay on the server.'}`)) return;
   const { signal } = session;
   $('delete').disabled = true;
+  if (current.store === 'lichess') say(`Deleting ${key} from Lichess.`);
   try {
     await api(keyPath(key), signal, { method: 'DELETE' });
     signal.throwIfAborted();
@@ -247,6 +330,8 @@ function openEditor(value) {
   $('editor-title').textContent = replacing ? 'Replace value' : 'New value';
   $('save').textContent = replacing ? 'Replace' : 'Store';
   $('editor-error').textContent = '';
+  $('store-field').hidden = !lichess?.connected;
+  $('store').value = lichess?.connected && value?.store !== 'local' ? 'lichess' : 'local';
   $('key').readOnly = replacing;
   $('key').value = value?.key ?? '';
   $('type').value = value?.contentType || 'application/json';
@@ -289,14 +374,18 @@ $('editor-form').addEventListener('submit', async event => {
   try {
     const body = $('from-file').checked ? $('file').files[0] : new TextEncoder().encode($('text').value);
     const size = body.size ?? body.length;
-    if (size > MAX_BYTES) return showError(`That is ${size.toLocaleString()} bytes. The limit is ${MAX_BYTES.toLocaleString()}.`);
+    const store = $('store').value;
+    const limit = MAX_BYTES[store];
+    if (size > limit) return showError(`That is ${size.toLocaleString()} bytes. The limit is ${limit.toLocaleString()}.`);
     if (!replacing) {
       // PUT has no create-only mode, so check a fresh list first. A write racing this check still wins or loses last.
       await loadKeys(signal);
       if (keys.some(item => item.key === key) &&
         !confirm(`"${key}" already exists. Replace its value?`)) return showError('Not stored. Choose a different key.');
     }
-    const res = await api(keyPath(key), signal, { method: 'PUT', body, headers: { 'Content-Type': contentType } });
+    $('editor-progress').textContent = store === 'lichess'
+      ? 'Uploading to Lichess, then reading it back to check it. Large values can take a minute.' : 'Storing.';
+    const res = await api(`${keyPath(key)}?store=${store}`, signal, { method: 'PUT', body, headers: { 'Content-Type': contentType } });
     signal.throwIfAborted();
     $('editor').close();
     await loadKeys(signal);
@@ -308,6 +397,7 @@ $('editor-form').addEventListener('submit', async event => {
   } catch (err) {
     fail(err, signal, $('editor').open ? showError : undefined);
   } finally {
+    $('editor-progress').textContent = '';
     saving = $('save').disabled = $('cancel').disabled = false;
   }
 });

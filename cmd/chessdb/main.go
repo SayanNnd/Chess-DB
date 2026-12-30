@@ -24,10 +24,12 @@ const usage = `Usage:
   chessdb encode FILE GAMES.pgn
   chessdb decode GAMES.pgn FILE
   chessdb check GAMES.pgn                    (checks that any PGN parses; stores nothing)
-  chessdb serve [-data DIR] [-addr HOST:PORT] [-tls-cert FILE -tls-key FILE]
+  chessdb serve [-data DIR] [-addr HOST:PORT] [-tls-cert FILE -tls-key FILE] [-lichess URL]
   chessdb token issue [-data DIR] PROJECT    (replaces the project's earlier token)
   chessdb token revoke [-data DIR] PROJECT
   chessdb backup [-data DIR] NEW_DIR`
+
+const lichessURL = "https://lichess.org"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -64,11 +66,12 @@ func run(args []string) error {
 		addr := flags.String("addr", "127.0.0.1:8080", "")
 		cert := flags.String("tls-cert", "", "")
 		key := flags.String("tls-key", "", "")
+		lichess := flags.String("lichess", lichessURL, "")
 		flags.Parse(args)
 		if flags.NArg() != 0 {
 			return errors.New(usage)
 		}
-		return serve(*data, *addr, *cert, *key)
+		return serve(*data, *addr, *cert, *key, *lichess)
 	case "token issue", "token revoke", "backup":
 		data := flags.String("data", "data", "")
 		flags.Parse(args)
@@ -106,7 +109,7 @@ func convert(command, in, out string) error {
 	return err
 }
 
-// check reports whether a PGN from any source parses, and whether it holds a Chess_DB value.
+// check reports whether a PGN from any source parses, and whether it holds a Chess-DB value.
 func check(in string, out io.Writer) error {
 	input, err := os.ReadFile(in)
 	if err != nil {
@@ -122,9 +125,9 @@ func check(in string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "parsed: %d game(s), %d half-moves, all legal\n", len(games), halfMoves)
 	if value, err := codec.Decode(string(input)); err != nil {
-		fmt.Fprintf(out, "Chess_DB value: no (%v)\n", err)
+		fmt.Fprintf(out, "Chess-DB value: no (%v)\n", err)
 	} else {
-		fmt.Fprintf(out, "Chess_DB value: yes, %d bytes\n", len(value))
+		fmt.Fprintf(out, "Chess-DB value: yes, %d bytes\n", len(value))
 	}
 	return nil
 }
@@ -136,7 +139,7 @@ func manage(command, data, arg string) error {
 			return err
 		}
 	}
-	store, err := server.Open(data)
+	store, err := server.Open(data, lichessURL)
 	if err != nil {
 		return err
 	}
@@ -157,23 +160,14 @@ func manage(command, data, arg string) error {
 	}
 }
 
-func isLoopback(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return host == "localhost" || ip != nil && ip.IsLoopback()
-}
-
-func serve(data, addr, cert, key string) error {
+func serve(data, addr, cert, key, lichess string) error {
 	if (cert == "") != (key == "") {
 		return errors.New("set both -tls-cert and -tls-key")
 	}
-	if cert == "" && !isLoopback(addr) {
+	if cert == "" && !server.IsLoopback(addr) {
 		return fmt.Errorf("%s is not a localhost address: HTTPS is required, set -tls-cert and -tls-key", addr)
 	}
-	store, err := server.Open(data)
+	store, err := server.Open(data, lichess)
 	if err != nil {
 		return err
 	}

@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Chess_DB</title>
+  <title>Chess-DB</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" type="module"></script>
 </head>
 <body>
   <header class="bar">
-    <h1>Chess_DB</h1>
-    <button type="button" id="disconnect" hidden>Disconnect</button>
+    <h1>Chess-DB</h1>
+    <button type="button" id="disconnect" hidden>Sign out</button>
   </header>
   <p id="status" role="status"></p>
 
@@ -23,7 +23,7 @@
         <input id="token" type="password" autocomplete="off" spellcheck="false" required aria-describedby="token-hint">
         <button class="primary">Connect</button>
       </div>
-      <p id="token-hint" class="hint">Kept in memory for this page only. Reloading the page disconnects.</p>
+      <p id="token-hint" class="hint">Kept in memory for this page only. Reloading the page signs you out.</p>
     </form>
 
     <div id="workspace" hidden>
@@ -37,6 +37,13 @@
         </div>
         <p id="empty" class="hint" hidden>No keys yet. Use New value to store one.</p>
         <ul id="key-list"></ul>
+        <div class="storage">
+          <h3>Lichess storage</h3>
+          <p id="lichess-state" class="hint"></p>
+          <button type="button" id="lichess-connect" hidden>Connect Lichess</button>
+          <a id="lichess-link" target="_blank" rel="noopener" hidden>Continue to Lichess (new tab)</a>
+          <button type="button" id="lichess-disconnect" hidden>Disconnect Lichess</button>
+        </div>
       </section>
 
       <div class="detail">
@@ -52,6 +59,7 @@
             </div>
           </div>
           <p id="value-meta" class="hint"></p>
+          <p class="hint">Stored <span id="value-store"></span> <a id="value-link" target="_blank" rel="noopener" hidden>Open the study</a></p>
           <pre id="value-body" tabindex="0" role="region" aria-label="Value"></pre>
         </section>
 
@@ -96,7 +104,14 @@
   <dialog id="editor" aria-labelledby="editor-title">
     <form id="editor-form">
       <h2 id="editor-title"></h2>
-      <p class="notice">Stored games are not private. Anyone with the moves can recover the value, so use non-sensitive data only.</p>
+      <p class="notice">Stored games are not encrypted. Anyone with the moves can recover the value, so use non-sensitive data only.</p>
+      <div id="store-field" hidden>
+        <label for="store">Store in</label>
+        <select id="store">
+          <option value="lichess">A private study on Lichess, up to 4 KiB</option>
+          <option value="local">Files on this server, up to 64 KiB</option>
+        </select>
+      </div>
       <label for="key">Key</label>
       <input id="key" required maxlength="128" pattern="(?!\.{1,2}$)[A-Za-z0-9._:\-]{1,128}" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="key-hint">
       <p id="key-hint" class="hint">1 to 128 letters, digits, or . _ : -</p>
@@ -111,7 +126,7 @@
         <p id="text-hint" class="hint">Line endings are saved as LF. Use a file to keep bytes exact.</p>
       </div>
       <div id="file-field" hidden>
-        <label for="file">File, up to 64 KiB</label>
+        <label for="file">File</label>
         <input id="file" type="file">
       </div>
       <label for="type">Content type</label>
@@ -121,6 +136,7 @@
         <option value="text/plain; charset=utf-8"></option>
         <option value="application/octet-stream"></option>
       </datalist>
+      <p id="editor-progress" class="hint" role="status"></p>
       <p id="editor-error" class="error" role="alert"></p>
       <div class="row end">
         <button type="button" id="cancel">Cancel</button>

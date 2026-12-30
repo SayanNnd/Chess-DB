@@ -27,7 +27,7 @@ type env struct {
 
 func start(t *testing.T, dir string) *env {
 	t.Helper()
-	store, err := Open(dir)
+	store, err := Open(dir, "https://lichess.invalid")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestTwoProjectsAcrossRestart(t *testing.T) {
 	e.want(b, "GET", user, "", 200, `{"v":"b"}`)
 	e.want(a, "GET", "/v1/keys", "", 200, "{\"keys\":[]}\n")
 	e.want(b, "GET", "/v1/keys", "", 200,
-		"{\"keys\":[{\"key\":\"user:123\",\"contentType\":\"application/json\",\"size\":9,\"games\":1}]}\n")
+		"{\"keys\":[{\"key\":\"user:123\",\"contentType\":\"application/json\",\"size\":9,\"games\":1,\"store\":\"local\"}]}\n")
 }
 
 func TestTokens(t *testing.T) {
@@ -153,7 +153,7 @@ func TestInterruptedWriteKeepsPreviousValue(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	if _, err := e.store.Put(ctx, id, "user:123", "text/plain", make([]byte, 4000)); err == nil {
+	if _, err := e.store.Put(ctx, id, "user:123", "text/plain", make([]byte, 4000), false); err == nil {
 		t.Fatal("write outlived its context")
 	}
 	e.want(token, "GET", user, "", 200, "old")
@@ -171,7 +171,8 @@ func TestDamagedGames(t *testing.T) {
 	e.want(token, "PUT", user, string(value), 201, "")
 	e.want(token, "GET", user, "", 200, string(value))
 	id, _ := e.store.Authenticate(t.Context(), token)
-	_, _, ids, err := e.store.lookup(t.Context(), id, "user:123")
+	found, err := lookup(t.Context(), e.store.db, id, "user:123")
+	ids := found.ids
 	if err != nil || len(ids) < 2 {
 		t.Fatalf("%d games, %v", len(ids), err)
 	}
@@ -199,7 +200,7 @@ func TestDamagedGames(t *testing.T) {
 	e.want(token, "GET", user+"/games/1", "", 500, failure)
 
 	e.want(token, "PUT", "/v1/keys/small", "one", 201, "")
-	_, _, small, err := e.store.lookup(t.Context(), id, "small")
+	small, err := lookup(t.Context(), e.store.db, id, "small")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +208,7 @@ func TestDamagedGames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(e.store.gamePath(small[0]), []byte(other[0]), 0o600); err != nil {
+	if err := os.WriteFile(e.store.gamePath(small.ids[0]), []byte(other[0]), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	e.want(token, "GET", "/v1/keys/small", "", 500, failure)

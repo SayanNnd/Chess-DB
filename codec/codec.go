@@ -33,6 +33,7 @@ type GameTrace struct {
 	Games     int
 	BitOffset int
 	Result    string
+	PGN       string
 	Moves     []Move
 }
 
@@ -82,7 +83,7 @@ func Encode(payload []byte) ([]string, error) {
 			}
 		}
 		for _, tag := range [][2]string{
-			{"Event", "Chess_DB"}, {"Site", "?"}, {"Date", "????.??.??"}, {"Round", "-"},
+			{"Event", "Chess-DB"}, {"Site", "?"}, {"Date", "????.??.??"}, {"Round", "-"},
 			{"White", "?"}, {"Black", "?"}, {"Result", g.Outcome().String()},
 		} {
 			g.AddTagPair(tag[0], tag[1])
@@ -119,6 +120,7 @@ func Trace(pgn string, n int) (*GameTrace, error) {
 	if traced == nil {
 		return nil, fmt.Errorf("no game %d", n)
 	}
+	t.PGN = traced.String()
 	t.Result = traced.Outcome().String()
 	return t, nil
 }
@@ -178,7 +180,7 @@ func decode(pgn string, visit visitor) ([]byte, error) {
 		return nil, errors.New("truncated header")
 	}
 	if string(data[:4]) != magic {
-		return nil, errors.New("not a Chess_DB value")
+		return nil, errors.New("not a Chess-DB value")
 	}
 	size := binary.BigEndian.Uint64(data[4:12])
 	if size > uint64(total/8-headerSize) {

@@ -1,4 +1,4 @@
-"""Minimal Chess_DB client using only the standard library."""
+"""Minimal Chess-DB client using only the standard library."""
 
 import json
 import urllib.error
