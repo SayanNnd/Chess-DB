@@ -2,6 +2,9 @@ package codec
 
 import (
 	"bytes"
+	"compress/flate"
+	"encoding/binary"
+	"hash/crc32"
 	"math/rand"
 	"regexp"
 	"strings"
@@ -107,7 +110,7 @@ func TestRoundTrip(t *testing.T) {
 	for i := range all {
 		all[i] = byte(i)
 	}
-	inputs := [][]byte{{}, []byte("hello, chess\n"), {0, 0, 0, 1}, make([]byte, 500), all, random(0, 4000)}
+	inputs := [][]byte{bytes.Repeat([]byte("chess"), 5000), make([]byte, MaxCompressed), {}, []byte("hello, chess\n"), {0, 0, 0, 1}, make([]byte, 500), all, random(0, 4000)}
 	for n := range 40 {
 		inputs = append(inputs, random(int64(n), n))
 	}
@@ -125,7 +128,7 @@ func TestRoundTrip(t *testing.T) {
 func TestEarlyEndAndMidByteBoundary(t *testing.T) {
 	type span struct{ start, moves int }
 	var games []span
-	_, err := decode(Join(mustEncode(t, random(0, 4000))), func(game, offset int, _ *chess.Game, _ candidate, _ int, _ string) {
+	_, err := read(Join(mustEncode(t, random(0, 4000))), func(game, offset int, _ *chess.Game, _ candidate, _ int, _ string) {
 		if game > len(games) {
 			games = append(games, span{offset, 0})
 		}
@@ -223,6 +226,79 @@ func TestChessComFormat(t *testing.T) {
 	}
 	if n := len(games[0].Moves()); n != 7 {
 		t.Fatalf("got %d moves", n)
+	}
+}
+
+func TestReadsValuesFromBeforeCompression(t *testing.T) {
+	want := strings.TrimSuffix(strings.Repeat("chess ", 8), " ")
+	const pgn = "1. b3 b6 2. b4 Nc6 3. b5 Rb8 4. Nc3 a6 5. Rb1 a5 6. a3 a4 7. Ra1 Ra8 8. Ra2 Ra5 9. Ra1 Ra6 10. Ra2 Ra5 11. Ra1 Ra6 12. bxa6 g5 13. d4 d6 14. Ra2 Nb8 15. Bd2 c6 16. Ra1 Bf5 17. Nb1 c5 18. Ba5 Qc7 19. Nc3 Qc8 20. Qd2 Qe6 21. f3 Qf6 22. Ra2 Qg6 23. Qd3 Bg7 24. Bxb6 d5 25. Qb5+ Nd7 26. Ne4 e5 27. Qa5 c4 28. Nf2 Bh6 29. Qb5 Ke7 30. Qb1 e4 31. Qa1 e3 32. Qc3 Nc5 33. Ra1 Kf6 34. Ba7 Be6 35. Ra2 Ke7 36. Qxc4 Qh5 37. Qxd5 Bh3 38. Nd3 Nxa6 39. c4 Nc7 40. Nf2 Na6 41. Nd3 Kf6 42. Qe5+ Kg6 43. Qxe3 Nc7 44. Bb6 Na6 45. Qe5 Bxg2 46. e3 Nc7 47. Rf2 f6 48. Nb4 Kg7 49. Kd1 Bxf3+ 50. Kc1 Be4 51. d5 Bf3 52. Nc6 Nb5 53. Qb8 Nc7 54. Kb1 Bd1 55. Bd4 Na8 56. Qe8 Qf3 57. Nb8 Qe2 58. Bc3 Qf3 59. Be1 Qg2 60. Qf7+ *"
+	got, err := Decode(pgn)
+	if err != nil || string(got) != want {
+		t.Fatalf("%q, %v", got, err)
+	}
+	if n := Pack([]byte(want)).Size(); n >= len(want) {
+		t.Fatalf("sample is stored as %d bytes, so it does not test the old format", n)
+	}
+}
+
+func TestCompressesOnlyWhenSmaller(t *testing.T) {
+	for name, c := range map[string]struct {
+		value      []byte
+		compressed bool
+	}{
+		"empty":          {nil, false},
+		"tiny":           {[]byte("hello"), false},
+		"incompressible": {random(1, 3000), false},
+		"text":           {bytes.Repeat([]byte("some text, "), 50), true},
+		"over the cap":   {make([]byte, MaxCompressed+1), false},
+	} {
+		p := Pack(c.value)
+		if p.compressed() != c.compressed || p.Size() > len(c.value) {
+			t.Errorf("%s: compressed %v, %d of %d bytes", name, p.compressed(), p.Size(), len(c.value))
+		}
+	}
+}
+
+func TestRejectsBadCompression(t *testing.T) {
+	deflate := func(n int) []byte {
+		var b bytes.Buffer
+		w, _ := flate.NewWriter(&b, flate.BestCompression)
+		w.Write(make([]byte, n))
+		w.Close()
+		return b.Bytes()
+	}
+	pack := func(stored []byte, original int) string {
+		data := binary.BigEndian.AppendUint64([]byte(magicDeflate), uint64(len(stored)))
+		data = binary.BigEndian.AppendUint32(data, crc32.ChecksumIEEE(make([]byte, original)))
+		games, err := Packed{append(data, stored...)}.Games()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Join(games)
+	}
+	good := deflate(500)
+	if v, err := Decode(pack(good, 500)); err != nil || len(v) != 500 {
+		t.Fatalf("control: %d bytes, %v", len(v), err)
+	}
+	flipped := bytes.Clone(good)
+	flipped[len(flipped)/2] ^= 0x10
+	for name, c := range map[string]struct {
+		pgn, want string
+	}{
+		"bomb":      {pack(deflate(20*MaxCompressed), 20*MaxCompressed), "expands to more"},
+		"one over":  {pack(deflate(MaxCompressed+1), MaxCompressed+1), "expands to more"},
+		"wrong sum": {pack(good, 501), "checksum"},
+		"flipped":   {pack(flipped, 500), ""},
+		"cut":       {pack(good[:len(good)-2], 500), "decompress"},
+		"trailing":  {pack(append(bytes.Clone(good), 1), 500), "extra bytes"},
+		"empty":     {pack(nil, 0), "decompress"},
+	} {
+		if v, err := Decode(c.pgn); err == nil || v != nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %d bytes, %v", name, len(v), err)
+		}
+		if _, err := Trace(c.pgn, 1); err == nil {
+			t.Errorf("%s: trace accepted", name)
+		}
 	}
 }
 

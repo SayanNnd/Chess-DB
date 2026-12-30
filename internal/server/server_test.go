@@ -68,6 +68,13 @@ func (e *env) want(method, path, body string, status int, response string) {
 
 const user = "/v1/keys/user:123"
 
+// noise returns text that compression cannot shrink.
+func noise(n int) string {
+	value := make([]byte, n)
+	rand.New(rand.NewSource(1)).Read(value)
+	return string(value)
+}
+
 func TestAcrossRestart(t *testing.T) {
 	e := start(t, t.TempDir())
 	e.want("PUT", user, `{"v":"a"}`, 201, "")
@@ -86,7 +93,7 @@ func TestAcrossRestart(t *testing.T) {
 	e.want("GET", user, "", 404, "")
 	e.want("GET", "/v1/keys/b", "", 200, `{"v":"b"}`)
 	e.want("GET", "/v1/keys", "", 200,
-		"{\"keys\":[{\"key\":\"b\",\"contentType\":\"application/json\",\"size\":9,\"games\":1,\"store\":\"local\"}]}\n")
+		"{\"keys\":[{\"key\":\"b\",\"contentType\":\"application/json\",\"size\":9,\"stored\":9,\"games\":1,\"store\":\"local\"}]}\n")
 }
 
 func TestRefusesOtherWebsites(t *testing.T) {
@@ -157,7 +164,14 @@ func TestRejectsBadRequests(t *testing.T) {
 	}
 	e.want("PUT", "/v1/keys/"+strings.Repeat("k", 128), "x", 201, "")
 	e.want("PUT", "/v1/keys/big", strings.Repeat("x", MaxValueBytes+1), 413, "")
+	if status, body, _ := e.do("PUT", "/v1/keys/big", noise(MaxStoredBytes+1)); status != 413 || !strings.Contains(body, "after compression") {
+		t.Fatal(status, body)
+	}
 	e.want("GET", "/v1/keys/big", "", 404, "")
+	// A value over the stored limit fits when it compresses well.
+	large := strings.Repeat("chess ", MaxValueBytes/6)
+	e.want("PUT", "/v1/keys/big", large, 201, "")
+	e.want("GET", "/v1/keys/big", "", 200, large)
 	e.want("POST", user, "x", 405, "")
 }
 
@@ -166,7 +180,7 @@ func TestInterruptedWriteKeepsPreviousValue(t *testing.T) {
 	e.want("PUT", user, "old", 201, "")
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	if _, err := e.store.Put(ctx, "user:123", "text/plain", make([]byte, 4000), false); err == nil {
+	if _, err := e.store.Put(ctx, "user:123", "text/plain", []byte(noise(4000)), false); err == nil {
 		t.Fatal("write outlived its context")
 	}
 	e.want("GET", user, "", 200, "old")
@@ -178,10 +192,9 @@ func TestInterruptedWriteKeepsPreviousValue(t *testing.T) {
 
 func TestDamagedGames(t *testing.T) {
 	e := start(t, t.TempDir())
-	value := make([]byte, 600)
-	rand.New(rand.NewSource(1)).Read(value)
-	e.want("PUT", user, string(value), 201, "")
-	e.want("GET", user, "", 200, string(value))
+	value := noise(600)
+	e.want("PUT", user, value, 201, "")
+	e.want("GET", user, "", 200, value)
 	found, err := lookup(t.Context(), e.store.db, "user:123")
 	ids := found.ids
 	if err != nil || len(ids) < 2 {
@@ -202,7 +215,7 @@ func TestDamagedGames(t *testing.T) {
 	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	e.want("GET", user, "", 200, string(value))
+	e.want("GET", user, "", 200, value)
 
 	if err := os.Remove(e.store.gamePath(ids[1])); err != nil {
 		t.Fatal(err)
@@ -253,7 +266,7 @@ func TestConcurrentWrites(t *testing.T) {
 
 func TestGameTrace(t *testing.T) {
 	e := start(t, t.TempDir())
-	e.want("PUT", user, strings.Repeat("chess", 100), 201, "")
+	e.want("PUT", user, noise(500), 201, "")
 	var bits strings.Builder
 	for n, games := 1, 1; n <= games; n++ {
 		status, body, _ := e.do("GET", user+"/games/"+string(rune('0'+n)), "")

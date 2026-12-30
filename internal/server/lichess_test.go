@@ -226,17 +226,15 @@ func changedMove(pgn string) string {
 
 func TestLichessRoundTrip(t *testing.T) {
 	e, f := startLinked(t)
-	// Holds checkmates, a stalemate and unfinished games.
-	value := strings.Repeat("ad", 300) + strings.Repeat("v", 300)
-	e.want("PUT", user, strings.Repeat("v", 300), 201, "")
-	if all := strings.Join(f.ours(), "\n"); !strings.Contains(all, `"1/2-1/2"`) {
-		t.Fatal("test value has no drawn game")
-	}
-	e.want("GET", user, "", 200, strings.Repeat("v", 300))
+	// Holds a checkmate, a draw and unfinished games.
+	value := noise(MaxLichessBytes - 3)
+	e.want("PUT", user, "first", 201, "")
 	e.want("PUT", user, value, 204, "")
-	all := f.ours()
-	if !strings.Contains(strings.Join(all, "\n"), "#") {
-		t.Fatal("test value has no checkmate")
+	all := strings.Join(f.ours(), "\n")
+	for _, ending := range []string{"#", `"1/2-1/2"`, `"*"`} {
+		if !strings.Contains(all, ending) {
+			t.Fatalf("test value has no game ending in %s", ending)
+		}
 	}
 	e.want("GET", user, "", 200, value)
 	e.want("GET", user+"/games/1", "", 200, "")
@@ -284,7 +282,7 @@ func TestLichessRoundTrip(t *testing.T) {
 }
 
 func TestLichessFailedReplaceKeepsOldValue(t *testing.T) {
-	big := strings.Repeat("new", 200)
+	big := noise(600)
 	for name, c := range map[string]struct {
 		breakIt func(f *fakeLichess)
 		status  int
@@ -332,7 +330,7 @@ func TestLichessRateLimit(t *testing.T) {
 
 func TestLichessTamperedOrRevoked(t *testing.T) {
 	e, f := startLinked(t)
-	value := strings.Repeat("v", 300)
+	value := noise(300)
 	e.want("PUT", user, value, 201, "")
 	for name, mangle := range map[string]func(string) string{
 		"changed move":    changedMove,
@@ -340,7 +338,7 @@ func TestLichessTamperedOrRevoked(t *testing.T) {
 	} {
 		f.set(func() { f.mangle = mangle })
 		status, body, _ := e.do("GET", user, "")
-		if status != 500 || strings.Contains(body, "vvv") {
+		if status != 500 || strings.Contains(body, value[:3]) {
 			t.Fatalf("%s: %d %s", name, status, body)
 		}
 	}
@@ -358,12 +356,15 @@ func TestLichessTamperedOrRevoked(t *testing.T) {
 func TestLichessValueTooLarge(t *testing.T) {
 	e, f := startLinked(t)
 	before := f.count("")
-	e.want("PUT", user, strings.Repeat("v", MaxLichessBytes+1), 413, "")
-	e.want("PUT", user, strings.Repeat("\x00", MaxLichessBytes), 413, "") // too many short games
+	e.want("PUT", user, noise(MaxLichessBytes+1), 413, "")
 	if f.count("") != before {
 		t.Fatal("contacted Lichess for a value that does not fit")
 	}
 	e.want("PUT", user+"?store=elsewhere", "v", 400, "")
+	// The limit applies after compression.
+	large := strings.Repeat("chess ", 10*MaxLichessBytes)
+	e.want("PUT", user, large, 201, "")
+	e.want("GET", user, "", 200, large)
 }
 
 func TestLichessLogin(t *testing.T) {

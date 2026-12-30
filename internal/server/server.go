@@ -17,10 +17,14 @@ import (
 	"github.com/SayanNnd/Chess-DB/codec"
 )
 
-// MaxValueBytes bounds a stored value. shortcut: encoding costs about 25
-// microseconds per half-move, so raise this only with a faster move generator.
-// The web UI repeats the limit in app.js and index.html.
-const MaxValueBytes = 64 << 10
+const (
+	// MaxValueBytes bounds a value before compression. The web UI repeats it.
+	MaxValueBytes = codec.MaxCompressed
+	// MaxStoredBytes bounds a local value after compression. shortcut: encoding
+	// costs about 25 microseconds per half-move, so raise this only with a
+	// faster move generator.
+	MaxStoredBytes = 64 << 10
+)
 
 //go:embed web
 var webFiles embed.FS
@@ -205,14 +209,16 @@ func (h handler) game(w http.ResponseWriter, r *http.Request, key string) {
 		return
 	}
 	reply(w, http.StatusOK, struct {
-		Key       string       `json:"key"`
-		Game      int          `json:"game"`
-		Games     int          `json:"games"`
-		BitOffset int          `json:"bitOffset"`
-		Result    string       `json:"result"`
-		PGN       string       `json:"pgn"`
-		Moves     []codec.Move `json:"moves"`
-	}{key, n, trace.Games, trace.BitOffset, trace.Result, trace.PGN, trace.Moves})
+		Key        string       `json:"key"`
+		Game       int          `json:"game"`
+		Games      int          `json:"games"`
+		BitOffset  int          `json:"bitOffset"`
+		Result     string       `json:"result"`
+		PGN        string       `json:"pgn"`
+		Moves      []codec.Move `json:"moves"`
+		Compressed bool         `json:"compressed"`
+		Stored     int          `json:"stored"`
+	}{key, n, trace.Games, trace.BitOffset, trace.Result, trace.PGN, trace.Moves, trace.Compressed, trace.Stored})
 }
 
 const callbackPath = "/lichess/callback"

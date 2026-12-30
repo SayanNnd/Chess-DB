@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	// MaxLichessBytes keeps a value inside one study. Lichess allows 64
+	// MaxLichessBytes keeps a compressed value inside one study. Lichess allows 64
 	// chapters, and a new study already holds an empty one.
 	MaxLichessBytes  = 4 << 10
 	maxLichessGames  = 60

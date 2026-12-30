@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS entries (
 	size INTEGER NOT NULL,
 	digest BLOB NOT NULL,
 	games TEXT NOT NULL, -- JSON array of local PGN IDs or Lichess chapter IDs, in decode order
-	study TEXT NOT NULL DEFAULT '' -- Lichess study ID, or empty for local PGN files
+	study TEXT NOT NULL DEFAULT '', -- Lichess study ID, or empty for local PGN files
+	stored INTEGER -- bytes after compression, or NULL for values from before it
 );
 -- Every study this app created. One that no entry uses is free for the next write.
 CREATE TABLE IF NOT EXISTS studies (
@@ -54,6 +55,7 @@ type Entry struct {
 	Key         string `json:"key"`
 	ContentType string `json:"contentType"`
 	Size        int    `json:"size"`
+	Stored      int    `json:"stored"` // bytes after compression
 	Games       int    `json:"games"`
 	Store       string `json:"store"`
 	URL         string `json:"url,omitempty"` // the Lichess study
@@ -80,6 +82,16 @@ func Open(dir, lichessURL string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("open index: %w", err)
+	}
+	// Indexes from before compression lack the stored column.
+	var current bool
+	err = db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_table_info('entries') WHERE name = 'stored')`).Scan(&current)
+	if err == nil && !current {
+		_, err = db.Exec(`ALTER TABLE entries ADD COLUMN stored INTEGER`)
+	}
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("upgrade index: %w", err)
 	}
 	if err := remote.adoptLogin(); err != nil {
 		db.Close()
@@ -115,14 +127,20 @@ func (s *Store) readLocal(ids []string) (string, error) {
 
 // Put writes and verifies a fresh set of games, then switches the index to it.
 func (s *Store) Put(ctx context.Context, key, contentType string, value []byte, toLichess bool) (created bool, err error) {
-	if toLichess && len(value) > MaxLichessBytes {
-		return false, &Error{http.StatusRequestEntityTooLarge, fmt.Sprintf("a value on Lichess can hold at most %d bytes", MaxLichessBytes)}
+	packed := codec.Pack(value)
+	limit, place := MaxStoredBytes, "this server"
+	if toLichess {
+		limit, place = MaxLichessBytes, "Lichess"
 	}
-	games, err := codec.Encode(value)
+	if packed.Size() > limit {
+		return false, &Error{http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("this value takes %d bytes after compression, and %s holds at most %d per value", packed.Size(), place, limit)}
+	}
+	games, err := packed.Games()
 	if err != nil {
 		return false, err
 	}
-	e := entry{contentType: contentType, size: len(value)}
+	e := entry{contentType: contentType, size: len(value), stored: packed.Size()}
 	sum := sha256.Sum256(value)
 	e.digest = sum[:]
 	if toLichess {
@@ -268,6 +286,7 @@ func (s *Store) studyAccount(ctx context.Context, study string) (account, error)
 type entry struct {
 	contentType string
 	size        int
+	stored      int
 	digest      []byte
 	ids         []string
 	study       string
@@ -290,8 +309,8 @@ func (s *Store) commit(ctx context.Context, key string, e entry) (old *entry, er
 	} else if !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO entries (key, content_type, size, digest, games, study)
-		VALUES (?, ?, ?, ?, ?, ?)`, key, e.contentType, e.size, e.digest, string(list), e.study); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO entries (key, content_type, size, digest, games, study, stored)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, key, e.contentType, e.size, e.digest, string(list), e.study, e.stored); err != nil {
 		return nil, err
 	}
 	return old, tx.Commit()
@@ -401,7 +420,7 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 }
 
 func (s *Store) List(ctx context.Context) ([]Entry, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key, content_type, size, json_array_length(games), study FROM entries ORDER BY key`)
+	rows, err := s.db.QueryContext(ctx, `SELECT key, content_type, size, coalesce(stored, size), json_array_length(games), study FROM entries ORDER BY key`)
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +429,7 @@ func (s *Store) List(ctx context.Context) ([]Entry, error) {
 	for rows.Next() {
 		var e Entry
 		var study string
-		if err := rows.Scan(&e.Key, &e.ContentType, &e.Size, &e.Games, &study); err != nil {
+		if err := rows.Scan(&e.Key, &e.ContentType, &e.Size, &e.Stored, &e.Games, &study); err != nil {
 			return nil, err
 		}
 		e.Store = "local"
