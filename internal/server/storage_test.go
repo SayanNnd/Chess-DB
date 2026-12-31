@@ -438,7 +438,7 @@ func TestAPIKeys(t *testing.T) {
 	call(key, "GET", "/api/v1/files", nil, 401, "")
 	call(fresh, "GET", "/api/v1/files", nil, 200, "")
 	e.want("POST", path+"/lock", nil, 204)
-	call(fresh, "GET", "/api/v1/files", nil, 423, "locked")
+	call(fresh, "GET", "/api/v1/files", nil, 200, "")
 	e.want("DELETE", path+"/apikey", nil, 204)
 	call(fresh, "GET", "/api/v1/files", nil, 401, "")
 

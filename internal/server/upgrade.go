@@ -12,21 +12,31 @@ import (
 	"time"
 )
 
-// upgrade creates the tables. Values from before storages become old values,
-// after a copy of that index is saved.
+// upgrade creates the tables, or brings those of an earlier version up to date.
+// Values from before storages are not used any more: their rows stay in renamed
+// tables, after a copy of that index is saved.
 func (s *Store) upgrade() error {
 	var version int
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	if version > 2 {
+	if version > indexVersion {
 		return fmt.Errorf("the index is from a newer Chess-DB")
 	}
-	var old bool
-	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries')`).Scan(&old); err != nil {
+	if version == 2 {
+		return s.tx(context.Background(), func(tx *sql.Tx) error {
+			_, err := tx.Exec(`ALTER TABLE accounts ADD COLUMN auto_lock INTEGER NOT NULL DEFAULT 0;
+				ALTER TABLE accounts ADD COLUMN connected INTEGER;
+				ALTER TABLE storages ADD COLUMN api_box BLOB;
+				ALTER TABLE sessions ADD COLUMN created INTEGER;` + schema)
+			return err
+		})
+	}
+	var old, studies bool
+	if err := s.db.QueryRow(`SELECT coalesce(max(name = 'entries'), 0), coalesce(max(name = 'studies'), 0) FROM sqlite_master WHERE type = 'table'`).Scan(&old, &studies); err != nil {
 		return err
 	}
-	if version == 2 || !old {
+	if version == indexVersion || !old {
 		_, err := s.db.Exec(schema)
 		return err
 	}
@@ -36,45 +46,14 @@ func (s *Store) upgrade() error {
 	}
 	var token string
 	err := s.tx(context.Background(), func(tx *sql.Tx) (err error) {
-		has := func(table, column string) (yes bool) {
-			if err == nil {
-				err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_table_info(?) WHERE name = ?)`, table, column).Scan(&yes)
-			}
-			return yes
+		rename := `ALTER TABLE entries RENAME TO old_entries;`
+		if studies {
+			rename += `ALTER TABLE studies RENAME TO old_studies;`
 		}
-		exec := func(query string, args ...any) {
-			if err == nil {
-				_, err = tx.Exec(query, args...)
-			}
+		if _, err := tx.Exec(rename + schema); err != nil {
+			return err
 		}
-		projects, onLichess := has("entries", "project_id"), has("entries", "study")
-		exec(`ALTER TABLE entries RENAME TO old_entries`)
-		if onLichess {
-			exec(`ALTER TABLE studies RENAME TO old_studies`)
-		}
-		exec(schema)
-		if onLichess {
-			// The first project keeps the plain key; later ones get "project:key".
-			name, join := `e.key`, ``
-			if projects {
-				name = `CASE WHEN row_number() OVER (PARTITION BY e.key ORDER BY p.id) = 1 THEN e.key ELSE p.name || ':' || e.key END`
-				join = `JOIN projects p ON p.id = e.project_id`
-			}
-			exec(`INSERT INTO old_values (key, content_type, size, digest, games, study, account)
-				SELECT ` + name + `, e.content_type, e.size, e.digest, e.games, e.study, lower(coalesce(s.owner, ''))
-				FROM old_entries e ` + join + ` LEFT JOIN old_studies s ON s.id = e.study WHERE e.study <> ''`)
-		}
-		if err == nil {
-			err = reportLocal(tx, onLichess)
-		}
-		exec(`DROP TABLE old_entries`)
-		if onLichess {
-			exec(`DROP TABLE old_studies`)
-		}
-		if projects {
-			exec(`DROP TABLE projects`)
-		}
-		if err == nil && !s.hosted() {
+		if !s.hosted() {
 			token, err = s.adoptToken(tx)
 		}
 		return err
@@ -88,29 +67,8 @@ func (s *Store) upgrade() error {
 			log.Printf("remove the old token file: %v", err)
 		}
 	}
-	log.Printf("upgraded the index; the earlier one is saved as %s", backup)
+	log.Printf("upgraded the index; the earlier one is saved as %s. Values from before storages are not shown any more. Their rows, files and games were not changed", backup)
 	return nil
-}
-
-// reportLocal says where values are that were never on Lichess. Their files stay.
-func reportLocal(tx *sql.Tx, onLichess bool) error {
-	where := ``
-	if onLichess {
-		where = `WHERE study = ''`
-	}
-	rows, err := tx.Query(`SELECT key, games FROM old_entries ` + where)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var key, games string
-		if err := rows.Scan(&key, &games); err != nil {
-			return err
-		}
-		log.Printf("value %q was only on this computer. This version stores on Lichess only, so it is not listed any more. Its files stay in the games folder: %s. Joined into one file in this order, \"chessdb decode\" reads them", key, games)
-	}
-	return rows.Err()
 }
 
 // adoptToken moves a login from its own file into the index, and returns that file.

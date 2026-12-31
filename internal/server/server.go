@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,12 +29,16 @@ var webFiles embed.FS
 const (
 	callbackPath = "/lichess/callback"
 	maxJSON      = 1 << 20
+	maxTry       = 400 // bytes, for 100 characters
+	minAutoLock  = 5   // minutes
+	maxAutoLock  = 7 * 24 * 60
 )
 
 type handler struct {
 	*Store
 	origin string // of the public URL, or empty when local
 	host   string
+	pages  string // version of the pages, as an ETag
 }
 
 type (
@@ -54,8 +60,10 @@ func NewHandler(s *Store) http.Handler {
 	if err != nil {
 		panic(err)
 	}
+	h.pages = webVersion(web)
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(web))
+	mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) { http.ServeFileFS(w, r, web, "docs.html") })
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.db.PingContext(r.Context()); err != nil {
 			fail(w, err)
@@ -64,17 +72,17 @@ func NewHandler(s *Store) http.Handler {
 		reply(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("GET /v1/me", h.me)
+	mux.HandleFunc("POST /v1/try", h.try)
 	mux.HandleFunc("POST /v1/login", h.login)
 	mux.HandleFunc("GET "+callbackPath, h.callback)
 
 	user := func(pattern string, next asUser) { mux.HandleFunc(pattern, h.user(next)) }
 	user("POST /v1/logout", h.logout)
 	user("POST /v1/accept", h.accept)
-	user("PUT /v1/budget", h.budget)
+	user("PUT /v1/settings", h.settings)
+	user("GET /v1/account", h.showAccount)
 	user("DELETE /v1/account", h.removeAccount)
-	user("GET /v1/old", h.old)
-	user("GET /v1/old/{value}", h.oldGet)
-	user("GET /v1/old/{value}/games", h.oldGames)
+	user("DELETE /v1/sessions", h.signOutEverywhere)
 	user("POST /v1/jobs/{job}/{action}", h.job)
 	user("POST /v1/storages", h.create)
 	user("POST /v1/open", h.openAny)
@@ -88,27 +96,61 @@ func NewHandler(s *Store) http.Handler {
 	in("POST /lock", h.lockOne)
 	in("DELETE ", h.remove)
 	in("GET ", h.overview)
-	in("POST /apikey", h.newAPIKey)
-	in("DELETE /apikey", h.revokeAPIKey)
-	in("GET /history", h.history)
-	in("POST /restore", h.restoreCommit)
-	in("GET /blocks", h.listBlocks)
-	in("GET /blocks/{block}", h.showBlock)
+	in("DELETE /apikey", h.dropAPIKey)
 
-	// Programs reach these too, with an API key.
-	both := func(pattern string, next inStorage) {
-		in(pattern, next)
+	// These need the storage to be open in the dashboard.
+	open := func(pattern string, next inStorage) {
+		in(pattern, func(w http.ResponseWriter, r *http.Request, a account, id string) error {
+			leave, err := h.enter(a, id)
+			if err != nil {
+				return err
+			}
+			defer leave()
+			return next(w, r, a, id)
+		})
+	}
+	open("POST /apikey", h.makeAPIKey)
+	open("GET /history", h.history)
+	open("POST /restore", h.restoreCommit)
+	open("GET /blocks", h.listBlocks)
+	open("GET /blocks/{block}", h.showBlock)
+
+	for pattern, next := range h.programRoutes() {
+		open(pattern, next)
 		method, path, _ := strings.Cut(pattern, " ")
 		mux.HandleFunc(method+" /api/v1"+path, h.program(next))
 	}
-	both("POST /sql", h.sql)
-	both("GET /tables", h.listTables)
-	both("GET /export", h.export)
-	both("GET /files", h.list)
-	both("PUT /files/{name...}", h.put)
-	both("GET /files/{name...}", h.get)
-	both("DELETE /files/{name...}", h.deleteOne)
 	return h.guard(mux)
+}
+
+// programRoutes are the ones that programs reach too, with an API key.
+// web/docs.html describes each of them, and a test checks that.
+func (h handler) programRoutes() map[string]inStorage {
+	return map[string]inStorage{
+		"POST /sql":               h.sql,
+		"GET /tables":             h.listTables,
+		"GET /export":             h.export,
+		"GET /files":              h.list,
+		"PUT /files/{name...}":    h.put,
+		"GET /files/{name...}":    h.get,
+		"DELETE /files/{name...}": h.deleteOne,
+	}
+}
+
+// webVersion lets browsers keep the pages until the program changes, because
+// embedded files have no time of change.
+func webVersion(web fs.FS) string {
+	sum := sha256.New()
+	fs.WalkDir(web, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := fs.ReadFile(web, name)
+		fmt.Fprintf(sum, "%s %d\n", name, len(data))
+		sum.Write(data)
+		return err
+	})
+	return `"` + hex.EncodeToString(sum.Sum(nil)[:8]) + `"`
 }
 
 // guard keeps other websites out.
@@ -146,6 +188,7 @@ func (h handler) guard(next http.Handler) http.Handler {
 		} else {
 			w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("ETag", h.pages)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -195,6 +238,23 @@ func done(w http.ResponseWriter) error {
 	return nil
 }
 
+// codes name the errors that have no name of their own, for programs.
+var codes = map[int]string{
+	http.StatusBadRequest:            "bad_request",
+	http.StatusUnauthorized:          "not_signed_in",
+	http.StatusForbidden:             "forbidden",
+	http.StatusNotFound:              "not_found",
+	http.StatusConflict:              "conflict",
+	http.StatusRequestEntityTooLarge: "too_large",
+	http.StatusLocked:                "locked",
+	http.StatusTooManyRequests:       "too_many_requests",
+	499:                              "cancelled",
+	http.StatusInternalServerError:   "internal",
+	http.StatusBadGateway:            "lichess_failed",
+	http.StatusServiceUnavailable:    "lichess_busy",
+	http.StatusGatewayTimeout:        "timeout",
+}
+
 func fail(w http.ResponseWriter, err error) {
 	var e *Error
 	switch {
@@ -210,9 +270,13 @@ func fail(w http.ResponseWriter, err error) {
 		log.Printf("error: %v", err)
 		e = &Error{Status: http.StatusInternalServerError, Message: "internal error"}
 	}
-	body := map[string]any{"error": e.Message}
+	code := e.Code
+	if code == "" {
+		code = codes[e.Status]
+	}
+	body := map[string]any{"error": e.Message, "code": code}
 	at := e.RetryAt
-	if e == errRateLimited {
+	if at.IsZero() && e.Status == http.StatusServiceUnavailable {
 		at = time.Now().Add(rateLimitPause)
 	}
 	if !at.IsZero() {
@@ -281,15 +345,19 @@ func (h handler) program(next inStorage) http.HandlerFunc {
 		key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok {
 			w.Header().Set("WWW-Authenticate", "Bearer")
-			fail(w, &Error{Status: http.StatusUnauthorized, Message: "send an API key as Authorization: Bearer"})
+			fail(w, &Error{Status: http.StatusUnauthorized, Code: "invalid_api_key", Message: "send an API key as Authorization: Bearer"})
 			return
 		}
-		a, id, err := h.apiKey(r.Context(), key)
+		a, id, box, err := h.apiKey(r.Context(), key)
 		if err == nil {
 			err = h.countRequest(a.ID, id)
 		}
 		if err == nil {
-			err = next(w, r, a, id)
+			var leave func()
+			if leave, err = h.enterAPI(r.Context(), a, id, key, box); err == nil {
+				defer leave()
+				err = next(w, r, a, id)
+			}
 		}
 		if err != nil {
 			fail(w, err)
@@ -341,6 +409,7 @@ func (h handler) login(w http.ResponseWriter, r *http.Request) {
 
 func (h handler) callback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Del("ETag")
 	http.SetCookie(w, &http.Cookie{Name: "lichess_state", Path: callbackPath, MaxAge: -1, HttpOnly: true, Secure: h.hosted(), SameSite: http.SameSiteLaxMode})
 	say := func(status int, text string) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -406,7 +475,7 @@ func (h handler) logout(w http.ResponseWriter, r *http.Request, a account) error
 	if err := h.endSession(r.Context(), c.Value); err != nil {
 		return err
 	}
-	h.lockAll(a.ID)
+	h.lock(a.ID, "")
 	http.SetCookie(w, &http.Cookie{Name: h.cookie(), Path: "/", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode})
 	return done(w)
 }
@@ -418,18 +487,44 @@ func (h handler) accept(w http.ResponseWriter, r *http.Request, a account) error
 	return done(w)
 }
 
-func (h handler) budget(w http.ResponseWriter, r *http.Request, a account) error {
-	var in struct{ Games int }
+// settings changes those that are in the request.
+func (h handler) settings(w http.ResponseWriter, r *http.Request, a account) error {
+	var in struct{ BigGames, AutoLock *int }
 	if err := h.json(w, r, &in); err != nil {
 		return err
 	}
-	if in.Games < blockGames || in.Games > h.limits.BigGames {
+	if n := in.BigGames; n != nil && (*n < blockGames || *n > h.limits.BigGames) {
 		return &Error{Status: http.StatusBadRequest, Message: fmt.Sprintf("choose between %d and %d games a day", blockGames, h.limits.BigGames)}
 	}
-	if _, err := h.db.ExecContext(r.Context(), `UPDATE accounts SET budget = ? WHERE id = ?`, in.Games, a.ID); err != nil {
+	if n := in.AutoLock; n != nil && *n != 0 && (*n < minAutoLock || *n > maxAutoLock) {
+		return &Error{Status: http.StatusBadRequest, Message: fmt.Sprintf("choose between %d and %d minutes, or 0 for never", minAutoLock, maxAutoLock)}
+	}
+	if _, err := h.db.ExecContext(r.Context(), `UPDATE accounts SET budget = coalesce(?, budget), auto_lock = coalesce(?, auto_lock) WHERE id = ?`,
+		in.BigGames, in.AutoLock, a.ID); err != nil {
 		return err
 	}
 	h.wake()
+	return done(w)
+}
+
+func (h handler) showAccount(w http.ResponseWriter, r *http.Request, a account) error {
+	session := ""
+	if c, err := r.Cookie(h.cookie()); err == nil && h.hosted() {
+		session = c.Value
+	}
+	view, err := h.accountView(r.Context(), a, session)
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, view)
+}
+
+// signOutEverywhere ends every session of the account, this one too.
+func (h handler) signOutEverywhere(w http.ResponseWriter, r *http.Request, a account) error {
+	if _, err := h.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE account = ?`, a.ID); err != nil {
+		return err
+	}
+	h.lock(a.ID, "")
 	return done(w)
 }
 
@@ -508,16 +603,16 @@ func (h handler) remove(w http.ResponseWriter, r *http.Request, a account, id st
 	return reply(w, http.StatusOK, map[string]int{"games": games})
 }
 
-func (h handler) newAPIKey(w http.ResponseWriter, r *http.Request, a account, id string) error {
-	key, err := h.setAPIKey(r.Context(), a, id, true)
+func (h handler) makeAPIKey(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	key, err := h.newAPIKey(r.Context(), a, id)
 	if err != nil {
 		return err
 	}
 	return reply(w, http.StatusCreated, map[string]string{"key": key})
 }
 
-func (h handler) revokeAPIKey(w http.ResponseWriter, r *http.Request, a account, id string) error {
-	if _, err := h.setAPIKey(r.Context(), a, id, false); err != nil {
+func (h handler) dropAPIKey(w http.ResponseWriter, r *http.Request, a account, id string) error {
+	if err := h.revokeAPIKey(r.Context(), a, id); err != nil {
 		return err
 	}
 	return done(w)
@@ -575,7 +670,7 @@ func (h handler) export(w http.ResponseWriter, r *http.Request, a account, id st
 	if err != nil {
 		return err
 	}
-	st, err := h.opened(a.ID, id)
+	st, err := h.loaded(a.ID, id)
 	if err != nil {
 		return err
 	}
@@ -591,7 +686,7 @@ func (h handler) export(w http.ResponseWriter, r *http.Request, a account, id st
 }
 
 func (h handler) history(w http.ResponseWriter, r *http.Request, a account, id string) error {
-	st, err := h.opened(a.ID, id)
+	st, err := h.loaded(a.ID, id)
 	if err != nil {
 		return err
 	}
@@ -629,9 +724,6 @@ func (h handler) list(w http.ResponseWriter, r *http.Request, a account, id stri
 }
 
 func (h handler) put(w http.ResponseWriter, r *http.Request, a account, id string) error {
-	if _, err := h.opened(a.ID, id); err != nil {
-		return err
-	}
 	data, err := h.body(w, r, MaxFileBytes)
 	if err != nil {
 		return err
@@ -700,32 +792,26 @@ func showGames(w http.ResponseWriter, traces []codec.GameTrace) error {
 	return reply(w, http.StatusOK, map[string]any{"games": list})
 }
 
+// try shows a short text as a game. Nothing is stored, and anyone may ask.
+func (h handler) try(w http.ResponseWriter, r *http.Request) {
+	text, err := h.body(w, r, maxTry)
+	if err == nil && len(text) == 0 {
+		err = &Error{Status: http.StatusBadRequest, Message: "send a text"}
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	traces, err := codec.Trace(codec.Join(codec.Encode(text)), nil)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	showGames(w, traces)
+}
+
 func (h handler) showBlock(w http.ResponseWriter, r *http.Request, a account, id string) error {
 	traces, err := h.games(r.Context(), a, id, r.PathValue("block"))
-	if err != nil {
-		return err
-	}
-	return showGames(w, traces)
-}
-
-func (h handler) old(w http.ResponseWriter, r *http.Request, a account) error {
-	list, err := h.oldValues(r.Context(), a)
-	if err != nil {
-		return err
-	}
-	return reply(w, http.StatusOK, map[string]any{"values": list})
-}
-
-func (h handler) oldGet(w http.ResponseWriter, r *http.Request, a account) error {
-	v, data, _, err := h.oldValue(r.Context(), a, r.PathValue("value"))
-	if err != nil {
-		return err
-	}
-	return attachment(w, v.Key, v.Type, data)
-}
-
-func (h handler) oldGames(w http.ResponseWriter, r *http.Request, a account) error {
-	_, _, traces, err := h.oldValue(r.Context(), a, r.PathValue("value"))
 	if err != nil {
 		return err
 	}

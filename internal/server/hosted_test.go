@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -267,19 +265,116 @@ func TestSpeedOfManyUsers(t *testing.T) {
 	}
 }
 
-// The first page shows a real game. UPDATE_SAMPLE=1 writes it again.
-func TestSampleGame(t *testing.T) {
-	traces, err := codec.Trace(strings.Join(codec.Encode([]byte("Hello from Chess-DB")), "\n\n"), nil)
-	if err != nil {
-		t.Fatal(err)
+// The first page plays what a visitor types.
+func TestTry(t *testing.T) {
+	e := start(t)
+	text := "Chess, \u265e and 日本"
+	games := field[[]gameView](t, e.want("POST", "/v1/try", []byte(text), 200), "games")
+	var pgn []string
+	for _, g := range games {
+		pgn = append(pgn, g.PGN)
 	}
-	w := httptest.NewRecorder()
-	showGames(w, traces)
-	if os.Getenv("UPDATE_SAMPLE") != "" {
-		os.WriteFile("web/sample.json", w.Body.Bytes(), 0o644)
+	if got, err := codec.Decode(codec.Join(pgn)); err != nil || string(got) != text {
+		t.Errorf("%q %v", got, err)
 	}
-	if got, _ := os.ReadFile("web/sample.json"); string(got) != w.Body.String() {
-		t.Error("web/sample.json is not what the codec makes")
+	e.want("POST", "/v1/try", noise(maxTry), 200)
+	e.want("POST", "/v1/try", noise(maxTry+1), 413)
+	e.want("POST", "/v1/try", []byte{}, 400)
+}
+
+func TestPagesAreCachedByContent(t *testing.T) {
+	e := start(t)
+	for _, path := range []string{"/", "/docs", "/style.css"} {
+		res := e.send("GET", path, nil, nil)
+		res.Body.Close()
+		tag := res.Header.Get("ETag")
+		if res.StatusCode != 200 || tag == "" {
+			t.Fatalf("%s: %d, ETag %q", path, res.StatusCode, tag)
+		}
+		if status, _ := e.do("GET", path, nil, http.Header{"If-None-Match": {tag}}); status != 304 {
+			t.Errorf("%s: %d for a page the browser has", path, status)
+		}
+	}
+	if status, _ := e.do("GET", "/v1/me", nil, nil); status != 200 {
+		t.Error(status)
+	}
+}
+
+func TestAccountAndSettings(t *testing.T) {
+	e := start(t, hostedConfig)
+	e.connect("Alice")
+	a, _ := e.create("A")
+	e.want("PUT", "/v1/settings", map[string]int{"autoLock": 30}, 204)
+	e.connect("Bob")
+	b, _ := e.create("B")
+	for _, c := range []struct {
+		body any
+		want int
+	}{
+		{map[string]int{"autoLock": 4}, 400}, {map[string]int{"autoLock": -1}, 400}, {map[string]int{"autoLock": maxAutoLock + 1}, 400}, {map[string]int{"autoLock": 5}, 204},
+		{map[string]int{"bigGames": 62}, 400}, {map[string]int{"bigGames": 401}, 400}, {map[string]int{"bigGames": 63}, 204}, {[]byte("{"), 400},
+		{map[string]int{"autoLock": 60, "bigGames": 9999}, 400},
+	} {
+		e.want("PUT", "/v1/settings", c.body, c.want)
+	}
+	// One setting leaves the other alone, and neither reaches another account.
+	e.want("GET", "/v1/me", nil, 200, `"autoLock":5`, `"bigGames":63`)
+	out := e.want("GET", "/v1/account", nil, 200, `/@/Bob"`, `["study:read","study:write"]`)
+	if strings.Contains(out, "Alice") {
+		t.Error("Bob sees Alice")
+	}
+	if s := field[[]sessionView](t, out, "sessions"); len(s) != 1 || !s[0].Current || s[0].Started == nil {
+		t.Errorf("%+v", s)
+	}
+	e.user = "Alice"
+	e.want("GET", "/v1/me", nil, 200, `"autoLock":30`, `"bigGames":400`)
+
+	// A second browser, then out of both. Bob stays signed in.
+	first := e.cookies["Alice"]
+	e.login("Alice")
+	if s := field[[]sessionView](t, e.want("GET", "/v1/account", nil, 200), "sessions"); len(s) != 2 {
+		t.Errorf("%+v", s)
+	}
+	e.want("DELETE", "/v1/sessions", nil, 204)
+	e.want("GET", a, nil, 401)
+	e.cookies["Alice"] = first
+	e.want("GET", a, nil, 401)
+	e.user = "Bob"
+	e.want("GET", b, nil, 200, `"open":true`)
+	e.user = "nobody"
+	e.want("GET", "/v1/account", nil, 401)
+	e.want("PUT", "/v1/settings", map[string]int{"autoLock": 0}, 401)
+	e.want("DELETE", "/v1/sessions", nil, 401)
+}
+
+func TestAutoLock(t *testing.T) {
+	e := linked(t)
+	path, key := e.create("A")
+	other, _ := e.create("B")
+	api := e.apiKey(path)
+	e.sleep(48 * time.Hour)
+	e.work()
+	e.want("GET", path+"/files", nil, 200) // never, unless asked for
+	e.want("PUT", "/v1/settings", map[string]int{"autoLock": 15}, 204)
+	for range 3 { // use keeps it open
+		e.sleep(14 * time.Minute)
+		e.want("GET", path+"/files", nil, 200)
+	}
+	e.want("GET", other, nil, 200) // looking at the numbers does not
+	e.work()
+	e.want("GET", other, nil, 200, `"open":false`)
+	e.sleep(14 * time.Minute)
+	e.want("GET", path, nil, 200, `"open":true`)
+	e.sleep(time.Minute)
+	e.call(api, "GET", "/tables", nil, 200)
+	e.want("GET", path+"/files", nil, 423) // exactly on time, also when the worker is busy
+	e.want("GET", "/v1/me", nil, 200, "Storage locked after 15 minutes")
+	e.call(api, "GET", "/tables", nil, 200) // programs go on
+	e.want("POST", "/v1/open", map[string]string{"key": key}, 200)
+	e.sleep(15 * time.Minute)
+	e.work()
+	if n := e.loadedCount(); n != 0 {
+		t.Errorf("%d keys are still in memory", n)
 	}
 }
 

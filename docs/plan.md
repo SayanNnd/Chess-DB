@@ -24,8 +24,11 @@ One Go binary with two modes:
 | 7 | Hosted mode | done, not deployed: see [hosting.md](hosting.md) |
 | 8 | Big files: staged, then sent over several days | done |
 | 9 | Time travel for the database | done |
+| 10a | Server: the API works without opening a storage, account and settings, old values removed | done |
+| 10b | New interface: first page, console, account, settings | in progress |
+| 10c | API documentation at `/docs`, with tested examples | not started |
 | - | Gate before hosting: whole-repo review, simplification, speed | done |
-| 10 | NoSQL documents | later |
+| 11 | NoSQL documents | later |
 
 ## Architecture
 
@@ -56,7 +59,7 @@ A storage key is never in the index, the staging area or a log line.
 | `CDB2` | DEFLATE, used only when smaller | the original bytes |
 | `CDB3` | 12-byte nonce and AES-256-GCM box | the box |
 
-Storages use `CDB3`. The first two are for offline files and old values, and stay readable.
+Storages use `CDB3`. The first two are for `chessdb encode` and the demonstration on the first page.
 
 **Block.** One `CDB3` stream of at most 63 games, all in one study. All its games carry `[Event "Chess-DB <block ID>"]`, an ID made of a fingerprint of the storage and random or hashed digits. It says nothing about the content. It groups the games again and lets the app delete exactly what it uploaded. Inside the box, the first byte says what the block is:
 
@@ -103,7 +106,8 @@ What this project allows. The server enforces all of it, for the dashboard and t
 | Part of that a big file may use | 400, can be lowered by the user |
 | Games in 24 hours, whole server * | 2,000 |
 | Storages per account * | 5 |
-| Open storages per account | 3 |
+| Storages open in the dashboard, per account | 3 |
+| Storages in memory for programs only, whole server | 16, each for 15 minutes after the last request |
 | Big files in progress per account | 1 |
 | API requests per account and minute * | 60 |
 | Reads from Lichess per account and minute * | 60 |
@@ -134,7 +138,7 @@ Things that are true now and easy to miss.
 - Memory for SQL is limited to 128 MB for the whole process.
 - Counts of API requests are saved once a minute, so a crash can lose the last ones.
 - Deleting an account keeps its counts of games, so that coming back does not reset the limits. They go after 30 days.
-- Block headers, the format and the sample game on the welcome page are guarded by fixed files in `codec/testdata` and `internal/server/web/sample.json`.
+- Block headers, and the format are guarded by fixed files in `codec/testdata`.
 
 Speed on a Ryzen 7 260 laptop. The network and Lichess itself come on top, and take far longer.
 
@@ -151,6 +155,8 @@ Speed on a Ryzen 7 260 laptop. The network and Lichess itself come on top, and t
 
 The first two compare with the chess library used before. The others compare with the first complete version: it saved a counter to disk on every API request, asked Windows to unlock the token each time, and used one processor.
 
+A program's request on the development computer, with a fake Lichess that answers at once and a database of 12 commits: 0.6 ms for a `SELECT` when the storage is in memory, 47 ms for the first request. The first one sends 6 requests to Lichess, one after the other, so in reality their time decides: about one to three seconds, more for a longer history.
+
 ## Stages
 
 ### 1. Codec
@@ -159,7 +165,7 @@ Acceptance: every byte value, empty input and random multi-game data round-trip.
 
 ### 2. Storages
 
-- Creating one makes a random 256-bit key, shown once with copy and download. The dashboard asks for a confirmation that it was saved. The server holds it in memory only while the storage is open. Locking, disconnecting Lichess or a restart forgets it.
+- Creating one makes a random 256-bit key, shown once with copy and download. The dashboard asks for a confirmation that it was saved. The server holds it in memory only while the storage is open or a program uses it. Locking, disconnecting Lichess or a restart closes the storage in the dashboard. An API key keeps a sealed copy of it, see stage 5.
 - The storage ID is a fingerprint of the key, so a wrong key is recognised at once. The authenticated blocks prove it.
 - Opening lists the account's "Chess-DB log" studies, reads those that belong to the storage or are unknown, and replays the log. That is also recovery: on a new server, connect the same account and enter the key. It costs no extra games.
 - A missing or damaged commit stops the opening with a message. It never opens with part of the data as if it were whole.
@@ -187,16 +193,23 @@ Acceptance: empty, binary and multi-study files, replace, failed replace, partia
 ### 5. API keys and clients
 
 - One key per storage, random, shown once, kept only as a hash. It can be rotated and revoked. It goes in the `Authorization` header.
-- It reaches that storage's SQL and files under `/api/v1/` and nothing else. If the storage is locked, the answer is `423`.
+- It reaches that storage's SQL and files under `/api/v1/` and nothing else. It always works: with the storage locked, and after a restart. Nobody has to open anything.
+- For that, the index holds the storage key encrypted with a key derived from the API key (HKDF-SHA-256, AES-256-GCM, bound to the account and storage). A second, separate derivation finds the storage. The index holds neither key in the clear, so it still opens nothing by itself.
+- The first request reads the storage from Lichess, and requests that come meanwhile share that. One that waits longer than 25 seconds gets `503` with `Retry-After`. Unused storages leave memory, but never while a request works with them.
+- An API request never opens the storage in the dashboard, which still asks for the storage key. Locking and automatic locking concern the dashboard only.
+- Revoking deletes the sealed copy. Making or replacing a key needs the storage open in the dashboard. Keys from before this have only a hash; the first use while the storage is open completes them, and until then the answer says so.
+- An API key is therefore as good as the storage key for reading and writing, and must be kept as safe.
+- Every error has a short `code` next to its text.
 - Other websites cannot call the API from a browser.
 - Clients for Go, JavaScript and Python.
 
-Acceptance: scope, rotation, revocation, locked storage.
+Acceptance: scope, rotation, revocation, a locked storage, a restart, a wrong key, a sealed key moved to another storage, many first requests at once, removal from memory during a write, a key with only a hash, and neither key on disk or in the log.
 
 ### 6. Dashboard
 
-- Account overview: today's use against the limits, when it frees up, history, recent activity. Storage overview: sizes, games, tables, files, API use and links to the studies. SQL editor with tables and schema. Files. Game browser with the board and what each move carries. Old values, read only.
+- Account overview: today's use against the limits, when it frees up, history, recent activity. Storage overview: sizes, games, tables, files, API use and links to the studies. SQL editor with tables and schema. Files. Game browser with the board and what each move carries.
 - Real numbers only. Light and dark, keyboard, phone width. Plain HTML, CSS and JavaScript.
+- Stage 10 replaces its look and adds to its pages.
 
 Acceptance: every main flow in a browser at desktop and phone width with a clean console.
 
@@ -205,7 +218,7 @@ Acceptance: every main flow in a browser at desktop and phone width with a clean
 - An explicit setting. It refuses to start without a public HTTPS address, a server secret and an allowlist of Lichess accounts.
 - Sign-in with Lichess, no passwords. Sessions in `Secure`, `HttpOnly`, `SameSite` cookies that expire, stored as hashes. Requests that change something must come from the app's own origin.
 - Every storage, file, job, key and number is looked up together with the signed-in account.
-- Lichess tokens are encrypted at rest with the server secret. Storage keys stay in memory. Neither is ever logged.
+- Lichess tokens are encrypted at rest with the server secret. Storage keys stay in memory, apart from the copy that only the API key opens. None is ever logged.
 - The limits above, the fair-use notice, suspending a user, and the pause switch.
 - Users can delete their account and data, and read a short notice of what the server keeps.
 - Health check, clean shutdown, backup and restore of the index, and a guide for one recommended free host. Nothing is deployed from this repository.
@@ -215,7 +228,7 @@ Acceptance: user A reaches nothing of user B by any route, sessions and forged r
 ### 8. Big files
 
 - The user sends the file once. The server compresses, encrypts and cuts it into blocks once, and stages the encrypted blocks: in an S3-compatible bucket when hosted, in the data folder when local. Then a worker sends a pack every day within its share of the daily games, so that normal writes still work.
-- Nothing needs the key or the user while sending, so it continues after a restart, with the storage locked. The last step, adding the file to the log, waits until the storage is open.
+- Nothing needs the key or the user while sending, so it continues after a restart, with the storage locked. The last step, adding the file to the log, waits until somebody opens the storage or a program uses it.
 - Each block is marked before it is sent and read back after. After a crash, the worker looks on Lichess for the marked block before sending again, so none is missing or doubled.
 - Until it is finished, the file downloads from staging and is marked as not fully on Lichess, and recovery elsewhere cannot restore it. The staged copy is deleted only after all blocks were read back again and the whole file's checksum matches.
 - Users share the one connection to Lichess in turns, one block each. Pause, resume, cancel. Repeated refusals by Lichess pause the queue with a message.
@@ -230,6 +243,33 @@ Acceptance, with a controlled clock and a fake S3 server: several days, the budg
 
 Acceptance: any earlier commit equals the image at that time; writes to it are refused; restore, then restore back.
 
+### 10. Interface, account, settings and API documentation
+
+**What was wrong with the first interface.** It worked and looked like homework: large flat pale green boxes with nothing inside, one weight of everything, no icons, the system font, outlined buttons that all looked alike, chess pieces from a text font, a blue chart that belonged to nothing, a bare text box as the SQL editor, tables without structure, and a first page that did not say in one look what this is. Nothing told a person where they were or what mattered.
+
+**Direction.** A database console: quiet, dense, exact. The game is the only decoration.
+
+- Dark first, on near-black neutral grey, with thin lines instead of filled boxes. A light theme with the same care. System, light or dark.
+- One accent, amber, for the main action, the selection and the data. Green, red and orange only for states.
+- Figtree for text and IBM Plex Mono for code, numbers and moves, both served from here under the Open Font License. Icons and chess pieces from Lucide (ISC), as two SVG sprites.
+- One set of parts: button, input, table, tabs, dialog, toast, menu, badge, code block with copy, empty state, skeleton. One spacing step of 4 px, small radii, 13 to 14 px text in the console.
+- Motion only to explain: the piece that moves, the bits that light up, a menu that opens. None of it when the system asks for less.
+- No framework, no build step, no other website contacted. Plain modules, a few KB each, cached by content.
+
+**Pages.** `/` is the first page before signing in and the console after. `/docs` is open to everyone.
+
+- First page: what it is, one action, and a live demonstration: type a text, the real codec on the server turns it into moves (`POST /v1/try`, at most 100 characters, nothing is stored), and the board plays them while the bits of each letter light up. Then how it works, SQL, files and history, limits and fair use, and that this is an experiment, not affiliated with Lichess.
+- Console, for the account: Overview, Account, Settings. For the chosen storage: Dashboard, SQL editor, Tables, Files, Games, History, Connect, Storage settings. A switcher for storages, breadcrumbs, a command palette on Ctrl+K, a user menu.
+- Account: the Lichess account, permissions, connection, space by storage and kind, games today and per day, sessions when hosted, what the server keeps, deleting the account.
+- Settings: theme, board, SQL editor and rows per page in the browser; games a day for big files and automatic locking on the server, for each account.
+- Settings of a storage: API key, lock, delete.
+- Automatic locking: after the chosen time without a request for that storage's data in the dashboard, it locks there. Looking at the overview does not count. Programs with an API key go on, and the page says so.
+- Documentation: every API route, error and limit, with examples in curl, JavaScript, Python and Go. A test fails when a route or status is missing, and runs the examples against a local server with the fake Lichess.
+
+**Not shown any more:** values from before storages. The upgrade saves a copy of such an index, renames its tables to `old_entries` and `old_studies`, and leaves the rows, the local game files and the games on Lichess alone.
+
+Acceptance: every page and state looked at in dark and light at 1440, 768 and 360 px, twice, with a clean console, by keyboard, with sufficient contrast and without sideways scrolling. Settings of one account do not touch another. Deleting asks for the typed name. An index with old values starts and keeps its rows.
+
 ### Gate before hosting
 
 Nothing is called ready to host until this passes.
@@ -240,13 +280,13 @@ Nothing is called ready to host until this passes.
 
 Legal move generation is the known slow part, and gets its own small generator early, checked against the chess library and known perft counts.
 
-### 10. NoSQL (later)
+### 11. NoSQL (later)
 
 JSON documents in collections, as a layer over the SQL database, so that the log format stays the same.
 
 ## Out of scope
 
-Open sign-up, billing, several Lichess accounts for one user, any way around Lichess limits, automated play, the S3 protocol as an API for users, and several server processes on one index. Local mode does not protect against programs running as the same user on the computer. In hosted mode, the operator could read an open storage from memory.
+Open sign-up, billing, several Lichess accounts for one user, any way around Lichess limits, automated play, the S3 protocol as an API for users, and several server processes on one index. Local mode does not protect against programs running as the same user on the computer. In hosted mode, the operator could read an open storage from memory, and one that a program uses.
 
 ## Decisions
 
@@ -260,7 +300,12 @@ Open sign-up, billing, several Lichess accounts for one user, any way around Lic
 | 2026-12-31 | A key per storage, shown once and never saved (reverses an automatic key per account, which was planned but not built) | People choose what to open, and the index alone opens nothing |
 | 2026-12-31 | Log database pages, not SQL text | Replaying text gives other results for random values and times |
 | 2026-12-31 | Keep the full log, no snapshots | Needed for time travel, and a snapshot costs games |
-| 2026-12-31 | No local value storage; old values are read only | Storages replace them |
+| 2026-12-31 | No local value storage | Storages replace it |
+| 2026-12-31 | Values from before storages are not shown any more (reverses reading them) | The owner does not need them. Their rows, files and games stay where they are |
+| 2026-12-31 | A new interface without a framework | The pages are few, the server embeds them, and there is no build step |
+| 2026-12-31 | Storages cannot be renamed | The name is in the first commit of the log, which nothing may change |
+| 2026-12-31 | Open storages can lock themselves after a chosen idle time | The server holds the key of an open one |
+| 2026-12-31 | An API key works without opening the storage first (reverses `423` for a locked one) | Programs must run on their own, also after a restart. The price is that an API key alone opens the data |
 | 2026-12-31 | A hosted mode for a few invited users (reverses "local toy for one person, no hosting") | Big files take days, so the sender must run all day |
 | 2026-12-31 | Files up to 1 MiB (reverses 4 MiB) | A larger file would take months and put needless load on Lichess |
 | 2026-12-31 | 5 MiB per account (reverses 10 MiB) | Little room for abuse |

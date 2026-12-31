@@ -1,3 +1,2 @@
 *.pgn -text
-internal/server/web/sample.json -text
 deploy/* text eol=lf

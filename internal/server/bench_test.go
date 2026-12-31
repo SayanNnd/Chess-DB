@@ -121,3 +121,18 @@ func TestMeasure(t *testing.T) {
 	runtime.ReadMemStats(&m)
 	t.Logf("memory from the system %d MiB", m.Sys>>20)
 }
+
+// The first request of a program after a restart. Compare with API/Tables.
+func BenchmarkAPIColdStart(b *testing.B) {
+	e, path, _ := benchDatabase(b)
+	header := map[string][]string{"Authorization": {"Bearer " + e.apiKey(path)}}
+	before, n := e.f.count("GET"), 0
+	for b.Loop() {
+		e.store.unload("")
+		n++
+		if status, out := e.do("GET", "/api/v1/tables", nil, header); status != 200 {
+			b.Fatal(status, out)
+		}
+	}
+	b.ReportMetric(float64(e.f.count("GET")-before)/float64(n), "reads/op")
+}

@@ -32,10 +32,12 @@ const (
 	MaxFileBytes = 1 << 20
 
 	maxDatabaseBytes = 2 << 20
-	maxCommitBytes   = 32 << 10 // of SQL changes, after compression
-	directBytes      = 16 << 10 // larger files, after compression, take the slow way
-	maxOpenStorages  = 3
-	maxNewStudies    = 28 // in 24 hours; Lichess allows 30
+	maxCommitBytes   = 32 << 10         // of SQL changes, after compression
+	directBytes      = 16 << 10         // larger files, after compression, take the slow way
+	maxOpenStorages  = 3                // in the dashboard, per account
+	maxLoaded        = 16               // in memory for programs only, whole server
+	loadedTime       = 15 * time.Minute // without use
+	maxNewStudies    = 28               // in 24 hours; Lichess allows 30
 	day              = 24 * time.Hour
 )
 
@@ -85,9 +87,11 @@ CREATE TABLE IF NOT EXISTS accounts (
 	accepted INTEGER, -- when the fair-use notice was accepted
 	suspended INTEGER NOT NULL DEFAULT 0,
 	budget INTEGER, -- games a day for big files, if the user lowered it
-	created INTEGER NOT NULL
+	created INTEGER NOT NULL,
+	auto_lock INTEGER NOT NULL DEFAULT 0, -- minutes without use until a storage locks itself, 0 for never
+	connected INTEGER -- the last sign-in with Lichess
 );
-CREATE TABLE IF NOT EXISTS sessions (hash BLOB PRIMARY KEY, account TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (hash BLOB PRIMARY KEY, account TEXT NOT NULL, expires INTEGER NOT NULL, created INTEGER);
 CREATE TABLE IF NOT EXISTS storages (
 	account TEXT NOT NULL,
 	id TEXT NOT NULL, -- fingerprint of the key
@@ -100,6 +104,7 @@ CREATE TABLE IF NOT EXISTS storages (
 	file_bytes INTEGER NOT NULL,
 	files INTEGER NOT NULL,
 	api_hash BLOB UNIQUE,
+	api_box BLOB, -- the storage key, sealed with the API key
 	PRIMARY KEY (account, id)
 );
 -- Every study this app made or recognised. One without a storage is free for the next write.
@@ -146,13 +151,9 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS jobs_account ON jobs (account);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
--- Values from before storages. They are read only.
-CREATE TABLE IF NOT EXISTS old_values (
-	id INTEGER PRIMARY KEY, key TEXT NOT NULL, content_type TEXT NOT NULL, size INTEGER NOT NULL, digest BLOB NOT NULL,
-	games TEXT NOT NULL, -- JSON array of chapter IDs
-	study TEXT NOT NULL, account TEXT NOT NULL
-);
-PRAGMA user_version = 2;`
+PRAGMA user_version = 3;`
+
+const indexVersion = 3
 
 const (
 	statePending = iota
@@ -173,11 +174,16 @@ type Store struct {
 	allow     map[string]bool
 	now       func() time.Time
 
+	life     context.Context // ends when the store closes
+	end      func()
+	loadWait time.Duration // how long a program's request waits for a storage
+
 	work chan struct{} // tells the worker that there is something to do
 
 	mu      sync.Mutex
 	logins  map[string]pendingLogin
-	open    map[string]*storage // by account/ID
+	open    map[string]*storage // in memory, by account/ID
+	loads   map[string]*loading // being read for a program
 	turns   map[string]*turn
 	retry   map[string]retry // when the worker may try an account again
 	windows map[string]*window
@@ -197,9 +203,10 @@ func Open(c Config) (*Store, error) {
 	s := &Store{
 		dir: c.Dir, publicURL: strings.TrimRight(c.PublicURL, "/"), lichess: remote, sealer: newSealer(c.Secret), limits: c.Limits,
 		allow: map[string]bool{}, now: time.Now, work: make(chan struct{}, 1),
-		logins: map[string]pendingLogin{}, open: map[string]*storage{}, turns: map[string]*turn{},
+		logins: map[string]pendingLogin{}, open: map[string]*storage{}, loads: map[string]*loading{}, loadWait: 25 * time.Second, turns: map[string]*turn{},
 		retry: map[string]retry{}, windows: map[string]*window{}, tokens: map[string]unsealed{}, apiUse: map[apiDay]int{},
 	}
+	s.life, s.end = context.WithCancel(context.Background())
 	for _, name := range c.Allow {
 		s.allow[strings.ToLower(name)] = true
 	}
@@ -243,14 +250,17 @@ func OpenIndex(dir string) (*Store, error) {
 		return nil, err
 	}
 	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 2 {
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != indexVersion {
 		db.Close()
 		return nil, errors.Join(err, errors.New("start the server once first, it upgrades this folder"))
 	}
-	return &Store{db: db, dir: dir, staging: folder(filepath.Join(dir, "staging")), now: time.Now}, nil
+	return &Store{db: db, dir: dir, staging: folder(filepath.Join(dir, "staging")), now: time.Now, end: func() {}}, nil
 }
 
-func (s *Store) Close() error { return errors.Join(s.saveAPIUse(context.Background()), s.db.Close()) }
+func (s *Store) Close() error {
+	s.end()
+	return errors.Join(s.saveAPIUse(context.Background()), s.db.Close())
+}
 
 func (s *Store) hosted() bool { return s.publicURL != "" }
 
@@ -364,13 +374,13 @@ func (s *Store) room(ctx context.Context, a account, games int, big bool) error 
 			continue
 		}
 		if games > l.limit {
-			return &Error{Status: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("this needs %d games, more than %s may send in a day (%d)", games, l.who, l.limit)}
+			return &Error{Status: http.StatusRequestEntityTooLarge, Code: "daily_limit", Message: fmt.Sprintf("this needs %d games, more than %s may send in a day (%d)", games, l.who, l.limit)}
 		}
 		at, err := s.freeAt(ctx, l.used+games-l.limit, l.sql, l.args...)
 		if err != nil {
 			return err
 		}
-		return &Error{Status: http.StatusTooManyRequests, RetryAt: at, Message: fmt.Sprintf("this needs %d games, and %s has %d of %d left today. There is room again at %s",
+		return &Error{Status: http.StatusTooManyRequests, Code: "daily_limit", RetryAt: at, Message: fmt.Sprintf("this needs %d games, and %s has %d of %d left today. There is room again at %s",
 			games, l.who, max(0, l.limit-l.used), l.limit, at.UTC().Format("2006-01-02 15:04 UTC"))}
 	}
 	return nil
@@ -391,7 +401,7 @@ func (s *Store) fits(ctx context.Context, account string, grow int64) error {
 	if err != nil || grow <= 0 || used+grow <= s.limits.AccountBytes {
 		return err
 	}
-	return &Error{Status: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("your account has %d of %d bytes in use and %d free, and this needs %d. Delete files or storages to make room",
+	return &Error{Status: http.StatusRequestEntityTooLarge, Code: "account_full", Message: fmt.Sprintf("your account has %d of %d bytes in use and %d free, and this needs %d. Delete files or storages to make room",
 		used, s.limits.AccountBytes, max(0, s.limits.AccountBytes-used), grow)}
 }
 

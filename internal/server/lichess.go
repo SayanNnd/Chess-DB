@@ -27,6 +27,7 @@ const (
 // Error is safe to show to API clients.
 type Error struct {
 	Status  int
+	Code    string // for programs, or empty for the usual one of the status
 	Message string
 	RetryAt time.Time // when a limit has room again, if known
 }
@@ -34,9 +35,9 @@ type Error struct {
 func (e *Error) Error() string { return e.Message }
 
 var (
-	errNotConnected = &Error{Status: http.StatusConflict, Message: "no Lichess account is connected"}
+	errNotConnected = &Error{Status: http.StatusConflict, Code: "lichess_not_connected", Message: "no Lichess account is connected. Connect it in the dashboard"}
 	errRateLimited  = &Error{Status: http.StatusServiceUnavailable, Message: "Lichess asked us to slow down. Try again in a minute"}
-	errPaused       = &Error{Status: http.StatusServiceUnavailable, Message: "the operator has paused all traffic to Lichess"}
+	errPaused       = &Error{Status: http.StatusServiceUnavailable, Code: "paused", Message: "the operator has paused all traffic to Lichess"}
 	errRefused      = &Error{Status: http.StatusBadGateway, Message: "Lichess refused the request, disconnect and reconnect your account"}
 	errGone         = &Error{Status: http.StatusBadGateway, Message: "Lichess could not find the study"}
 	errUnreachable  = &Error{Status: http.StatusBadGateway, Message: "could not reach Lichess"}

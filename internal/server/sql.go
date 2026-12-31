@@ -115,7 +115,7 @@ func runSQL(ctx context.Context, image []byte, statements []memdb.Statement) ([]
 func (s *Store) SQL(ctx context.Context, a account, id string, q sqlRequest) (reply sqlReply, err error) {
 	start := time.Now()
 	defer func() { reply.Millis = float64(time.Since(start).Microseconds()) / 1000 }()
-	st, err := s.opened(a.ID, id)
+	st, err := s.loaded(a.ID, id)
 	if err != nil {
 		return reply, err
 	}
@@ -163,7 +163,7 @@ func (s *Store) SQL(ctx context.Context, a account, id string, q sqlRequest) (re
 		return reply, err
 	}
 	defer release()
-	if _, err := s.opened(a.ID, id); err != nil { // locked or deleted meanwhile
+	if err := s.still(st); err != nil { // deleted meanwhile
 		return reply, err
 	}
 	if now := st.state.Load(); !same(now.image, before.image) {
@@ -222,7 +222,7 @@ func (s *Store) restore(ctx context.Context, a account, id string, seq uint32) (
 		return c, err
 	}
 	defer release()
-	st, err := s.opened(a.ID, id)
+	st, err := s.loaded(a.ID, id)
 	if err != nil {
 		return c, err
 	}
@@ -252,7 +252,7 @@ type tableInfo struct {
 
 // tables describes the schema for the dashboard.
 func (s *Store) tables(ctx context.Context, a account, id string, at uint32) ([]tableInfo, error) {
-	st, err := s.opened(a.ID, id)
+	st, err := s.loaded(a.ID, id)
 	if err != nil {
 		return nil, err
 	}

@@ -442,9 +442,9 @@ func TestLimits(t *testing.T) {
 	})
 	t.Run("big file share", func(t *testing.T) {
 		e, _, _ := queued(t)
-		e.want("PUT", "/v1/budget", map[string]int{"games": 5}, 400)
-		e.want("PUT", "/v1/budget", map[string]int{"games": 401}, 400)
-		e.want("PUT", "/v1/budget", map[string]int{"games": 70}, 204)
+		e.want("PUT", "/v1/settings", map[string]int{"bigGames": 5}, 400)
+		e.want("PUT", "/v1/settings", map[string]int{"bigGames": 401}, 400)
+		e.want("PUT", "/v1/settings", map[string]int{"bigGames": 70}, 204)
 		e.work()
 		if sent := e.job().Sent; sent == 0 || sent > 70 {
 			t.Errorf("%d games sent", sent)

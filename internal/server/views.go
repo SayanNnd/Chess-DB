@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -20,13 +22,14 @@ type storageView struct {
 	FileBytes   int64     `json:"fileBytes"`
 	Waiting     int64     `json:"waitingBytes"`
 	APIKey      bool      `json:"apiKey"`
+	OldAPIKey   bool      `json:"oldApiKey"`   // needs the open storage once to work on its own
 	APIRequests int       `json:"apiRequests"` // today, UTC
 	Warning     string    `json:"warning,omitempty"`
 	Studies     []string  `json:"studies,omitempty"`
 }
 
 func (s *Store) storageViews(ctx context.Context, a account, id string) ([]storageView, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT s.id, s.name, s.created, s.seq, s.files, s.db_bytes, s.log_bytes, s.file_bytes, s.api_hash IS NOT NULL,
+	rows, err := s.db.QueryContext(ctx, `SELECT s.id, s.name, s.created, s.seq, s.files, s.db_bytes, s.log_bytes, s.file_bytes, s.api_hash IS NOT NULL, s.api_hash IS NOT NULL AND s.api_box IS NULL,
 		(SELECT coalesce(sum(size), 0) FROM jobs j WHERE j.account = s.account AND j.storage = s.id),
 		(SELECT coalesce(sum(games), 0) FROM blocks b WHERE b.account = s.account AND b.storage = s.id AND b.state = ?1),
 		(SELECT coalesce(sum(requests), 0) FROM api_use u WHERE u.account = s.account AND u.storage = s.id AND u.day = ?2)
@@ -40,7 +43,7 @@ func (s *Store) storageViews(ctx context.Context, a account, id string) ([]stora
 	for rows.Next() {
 		var v storageView
 		var created int64
-		if err := rows.Scan(&v.ID, &v.Name, &created, &v.Commits, &v.Files, &v.Database, &v.History, &v.FileBytes, &v.APIKey,
+		if err := rows.Scan(&v.ID, &v.Name, &created, &v.Commits, &v.Files, &v.Database, &v.History, &v.FileBytes, &v.APIKey, &v.OldAPIKey,
 			&v.Waiting, &v.Games, &v.APIRequests); err != nil {
 			return nil, err
 		}
@@ -48,7 +51,7 @@ func (s *Store) storageViews(ctx context.Context, a account, id string) ([]stora
 		s.mu.Lock()
 		v.APIRequests += s.apiUse[apiDay{a.ID, v.ID, s.now().Unix() / 86400}]
 		s.mu.Unlock()
-		if st, err := s.opened(a.ID, v.ID); err == nil {
+		if st, ok := s.opened(a.ID, v.ID); ok {
 			v.Open, v.Warning = true, st.warning
 		}
 		list = append(list, v)
@@ -82,6 +85,7 @@ func (s *Store) storageView(ctx context.Context, a account, id string) (storageV
 
 // dashboard fills in what the overview shows.
 func (s *Store) dashboard(ctx context.Context, a account, out map[string]any) error {
+	s.lockIdle(a)
 	storages, err := s.storageViews(ctx, a, "")
 	if err != nil {
 		return err
@@ -150,15 +154,15 @@ func (s *Store) dashboard(ctx context.Context, a account, out map[string]any) er
 	if err := events.Err(); err != nil {
 		return err
 	}
-	var garbage, old int
-	if err := s.db.QueryRowContext(ctx, `SELECT (SELECT coalesce(sum(games), 0) FROM blocks WHERE account = ?1 AND state = ?2), (SELECT count(*) FROM old_values WHERE account = ?1)`,
-		a.ID, stateGarbage).Scan(&garbage, &old); err != nil {
+	var garbage int
+	if err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(games), 0) FROM blocks WHERE account = ? AND state = ?`,
+		a.ID, stateGarbage).Scan(&garbage); err != nil {
 		return err
 	}
 	out["connected"] = a.Token != ""
 	out["user"], out["accepted"], out["suspended"] = a.Name, a.Accepted, a.Suspended
 	out["storages"], out["jobs"], out["activity"], out["history"] = storages, infos, activity, history
-	out["oldValues"], out["gamesToDelete"] = old, garbage
+	out["gamesToDelete"], out["autoLock"] = garbage, a.AutoLock
 	out["lichess"] = s.lichess.base
 	if at := s.lichess.blockedUntil.Load(); at > s.now().UnixNano() {
 		out["waitingUntil"] = time.Unix(0, at).UTC()
@@ -176,4 +180,55 @@ func (s *Store) dashboard(ctx context.Context, a account, out map[string]any) er
 		"storages": s.limits.Storages, "openStorages": maxOpenStorages, "requests": s.limits.Requests,
 	}
 	return nil
+}
+
+type sessionView struct {
+	Started *time.Time `json:"started,omitempty"` // unknown for sessions of earlier versions
+	Expires time.Time  `json:"expires"`
+	Current bool       `json:"current"`
+}
+
+type accountView struct {
+	User        string        `json:"user"`
+	Profile     string        `json:"profile"`
+	Permissions []string      `json:"permissions"`
+	Since       time.Time     `json:"since"` // first seen by this server
+	Connected   *time.Time    `json:"connected,omitempty"`
+	Accepted    *time.Time    `json:"accepted,omitempty"`
+	Sessions    []sessionView `json:"sessions,omitempty"`
+}
+
+// accountView is for the account page. A session secret marks the current one.
+func (s *Store) accountView(ctx context.Context, a account, session string) (accountView, error) {
+	v := accountView{User: a.Name, Profile: s.lichess.base + "/@/" + a.Name, Permissions: strings.Fields(lichessScope)}
+	unix := func(at sql.NullInt64) *time.Time {
+		if !at.Valid {
+			return nil
+		}
+		t := time.Unix(at.Int64, 0).UTC()
+		return &t
+	}
+	var created int64
+	var connected, accepted sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT created, connected, accepted FROM accounts WHERE id = ?`, a.ID).Scan(&created, &connected, &accepted); err != nil {
+		return v, err
+	}
+	v.Since, v.Connected, v.Accepted = time.Unix(created, 0).UTC(), unix(connected), unix(accepted)
+	rows, err := s.db.QueryContext(ctx, `SELECT created, expires, hash = ? FROM sessions WHERE account = ? AND expires > ? ORDER BY expires DESC`,
+		hash(session), a.ID, s.now().Unix())
+	if err != nil {
+		return v, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var started sql.NullInt64
+		var expires int64
+		var one sessionView
+		if err := rows.Scan(&started, &expires, &one.Current); err != nil {
+			return v, err
+		}
+		one.Started, one.Expires = unix(started), time.Unix(expires, 0).UTC()
+		v.Sessions = append(v.Sessions, one)
+	}
+	return v, rows.Err()
 }

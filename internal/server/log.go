@@ -418,7 +418,7 @@ func (s *Store) place(ctx context.Context, a account, storage, kind string, b bl
 			}
 			if u.Studies >= maxNewStudies {
 				at, err := s.freeAt(ctx, 1, `account = ? AND studies > 0`, a.ID)
-				return "", errors.Join(err, &Error{Status: http.StatusTooManyRequests, RetryAt: at, Message: "Lichess allows no more new studies for this account today. Try again tomorrow"})
+				return "", errors.Join(err, &Error{Status: http.StatusTooManyRequests, Code: "daily_limit", RetryAt: at, Message: "Lichess allows no more new studies for this account today. Try again tomorrow"})
 			}
 			name := logStudies
 			if kind == "file" {

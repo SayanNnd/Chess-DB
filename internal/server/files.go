@@ -46,7 +46,7 @@ type fileInfo struct {
 // listFiles returns the files whose names start with a prefix, by name. Files
 // still on their way to Lichess are listed too, and say so.
 func (s *Store) listFiles(ctx context.Context, a account, id, prefix string) ([]fileInfo, error) {
-	st, err := s.opened(a.ID, id)
+	st, err := s.loaded(a.ID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +116,7 @@ func (s *Store) gamesByBlock(ctx context.Context, a account, id string) (map[str
 // readFile returns a file from Lichess, or from memory if it was read before.
 // A file still on its way comes from staging, unless an older one is there.
 func (s *Store) readFile(ctx context.Context, a account, id, name string) (f file, data []byte, uploading bool, err error) {
-	st, err := s.opened(a.ID, id)
+	st, err := s.loaded(a.ID, id)
 	if err != nil {
 		return f, nil, false, err
 	}
@@ -241,7 +241,7 @@ type upload struct {
 // putFile stores a file at once if it is small, or queues it if the caller
 // agreed to that. With dry, it only says what would happen.
 func (s *Store) putFile(ctx context.Context, a account, id, name, contentType string, data []byte, dry, queue bool) (u upload, err error) {
-	st, err := s.opened(a.ID, id)
+	st, err := s.loaded(a.ID, id)
 	if err != nil {
 		return u, err
 	}
@@ -261,7 +261,7 @@ func (s *Store) putFile(ctx context.Context, a account, id, name, contentType st
 		return u, err
 	}
 	defer release()
-	if _, err := s.opened(a.ID, id); err != nil {
+	if err := s.still(st); err != nil {
 		return u, err
 	}
 	sum := sha256.Sum256(data)
@@ -318,7 +318,7 @@ func (s *Store) putFile(ctx context.Context, a account, id, name, contentType st
 		return u, s.putDirect(ctx, a, st, f, old, blocks, data, grow)
 	}
 	if !queue {
-		return u, &Error{Status: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf(
+		return u, &Error{Status: http.StatusRequestEntityTooLarge, Code: "needs_queue", Message: fmt.Sprintf(
 			"this file takes %d games and about %d days to send. Repeat the request with ?queue=1 to agree to that", u.Games, u.Days)}
 	}
 	u.Queued = f.id
@@ -415,7 +415,7 @@ func (s *Store) deleteFile(ctx context.Context, a account, id, name string) erro
 		return err
 	}
 	defer release()
-	st, err := s.opened(a.ID, id)
+	st, err := s.loaded(a.ID, id)
 	if err != nil {
 		return err
 	}
@@ -457,7 +457,7 @@ type blockInfo struct {
 
 // blocks lists the groups of games of a storage, the newest first.
 func (s *Store) blocks(ctx context.Context, a account, id string) ([]blockInfo, error) {
-	st, err := s.opened(a.ID, id)
+	st, err := s.loaded(a.ID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -487,7 +487,7 @@ func (s *Store) blocks(ctx context.Context, a account, id string) ([]blockInfo, 
 
 // games reads one block from Lichess and shows what every move carries.
 func (s *Store) games(ctx context.Context, a account, id, block string) ([]codec.GameTrace, error) {
-	st, err := s.opened(a.ID, id)
+	st, err := s.loaded(a.ID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -515,70 +515,4 @@ func (s *Store) games(ctx context.Context, a account, id, block string) ([]codec
 		return nil, fmt.Errorf("%w: %w", errChanged, err)
 	}
 	return traces, nil
-}
-
-// ---- Values from before storages ----
-
-type oldValue struct {
-	ID    int64  `json:"id"`
-	Key   string `json:"key"`
-	Type  string `json:"type"`
-	Size  int    `json:"size"`
-	Games int    `json:"games"`
-	Study string `json:"study"`
-}
-
-func (s *Store) oldValues(ctx context.Context, a account) ([]oldValue, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, key, content_type, size, json_array_length(games), study FROM old_values WHERE account = ? ORDER BY key`, a.ID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	list := []oldValue{}
-	for rows.Next() {
-		var v oldValue
-		if err := rows.Scan(&v.ID, &v.Key, &v.Type, &v.Size, &v.Games, &v.Study); err != nil {
-			return nil, err
-		}
-		v.Study = s.lichess.base + "/study/" + v.Study
-		list = append(list, v)
-	}
-	return list, rows.Err()
-}
-
-func (s *Store) oldValue(ctx context.Context, a account, id string) (v oldValue, data []byte, traces []codec.GameTrace, err error) {
-	var sum []byte
-	var games, study string
-	err = s.db.QueryRowContext(ctx, `SELECT key, content_type, digest, games, study FROM old_values WHERE account = ? AND id = ?`, a.ID, id).
-		Scan(&v.Key, &v.Type, &sum, &games, &study)
-	if errors.Is(err, sql.ErrNoRows) {
-		return v, nil, nil, errNotFound
-	}
-	if err != nil {
-		return v, nil, nil, err
-	}
-	if err := s.mayRead(a); err != nil {
-		return v, nil, nil, err
-	}
-	chapters, err := s.lichess.export(ctx, a.Token, study)
-	if err != nil {
-		return v, nil, nil, err
-	}
-	var wanted []chapter
-	for id := range strings.SplitSeq(strings.Trim(games, `[]"`), `","`) {
-		i := slices.IndexFunc(chapters, func(c chapter) bool { return c.id == id })
-		if i < 0 {
-			return v, nil, nil, errMissing
-		}
-		wanted = append(wanted, chapters[i])
-	}
-	pgn := joinPGN(wanted)
-	if data, err = codec.Decode(pgn); err != nil {
-		return v, nil, nil, fmt.Errorf("%w: %w", errChanged, err)
-	}
-	if now := sha256.Sum256(data); !bytes.Equal(now[:], sum) {
-		return v, nil, nil, errChanged
-	}
-	traces, err = codec.Trace(pgn, nil)
-	return v, data, traces, err
 }

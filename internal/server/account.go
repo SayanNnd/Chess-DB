@@ -24,6 +24,7 @@ const (
 	sessionTime        = 14 * 24 * time.Hour
 	maxLogins          = 1000
 	maxLoginsPerMinute = 10
+	lichessScope       = "study:read study:write"
 )
 
 // account is a Lichess account. Its ID is the username in lower case.
@@ -33,14 +34,15 @@ type account struct {
 	Accepted  bool   // the fair-use notice
 	Suspended bool
 	Budget    int // games a day that a big file may use
+	AutoLock  int // minutes without use until a storage locks itself, 0 for never
 }
 
 var (
 	validAccount = regexp.MustCompile(`^[a-z0-9_-]{2,30}$`)
 
 	errSignIn = &Error{Status: http.StatusUnauthorized, Message: "sign in first"}
-	errNotice = &Error{Status: http.StatusForbidden, Message: "accept the fair-use notice in the dashboard first"}
-	errBanned = &Error{Status: http.StatusForbidden, Message: "this account is suspended: you can read and export your data, but not write"}
+	errNotice = &Error{Status: http.StatusForbidden, Code: "notice_not_accepted", Message: "accept the fair-use notice in the dashboard first"}
+	errBanned = &Error{Status: http.StatusForbidden, Code: "suspended", Message: "this account is suspended: you can read and export your data, but not write"}
 	errClosed = &Error{Status: http.StatusForbidden, Message: "this server is for invited accounts only"}
 )
 
@@ -75,8 +77,8 @@ func (s sealer) open(data []byte) ([]byte, error) {
 func (s *Store) account(ctx context.Context, id string) (account, error) {
 	a := account{ID: id}
 	var sealed []byte
-	err := s.db.QueryRowContext(ctx, `SELECT name, token, accepted IS NOT NULL, suspended, coalesce(budget, ?) FROM accounts WHERE id = ?`,
-		s.limits.BigGames, id).Scan(&a.Name, &sealed, &a.Accepted, &a.Suspended, &a.Budget)
+	err := s.db.QueryRowContext(ctx, `SELECT name, token, accepted IS NOT NULL, suspended, coalesce(budget, ?), auto_lock FROM accounts WHERE id = ?`,
+		s.limits.BigGames, id).Scan(&a.Name, &sealed, &a.Accepted, &a.Suspended, &a.Budget, &a.AutoLock)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, errSignIn
 	}
@@ -174,7 +176,7 @@ func (s *Store) startLogin(redirectURI string) (state, link string, err error) {
 		"redirect_uri":          {redirectURI},
 		"code_challenge_method": {"S256"},
 		"code_challenge":        {base64.RawURLEncoding.EncodeToString(challenge[:])},
-		"scope":                 {"study:read study:write"},
+		"scope":                 {lichessScope},
 		"state":                 {state},
 	}.Encode(), nil
 }
@@ -249,8 +251,8 @@ func (s *Store) saveLogin(ctx context.Context, token string) (string, error) {
 			}
 		}
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO accounts (id, name, token, created) VALUES (?, ?, ?, ?)
-		ON CONFLICT (id) DO UPDATE SET name = excluded.name, token = excluded.token`, id, user.Username, sealed, s.now().Unix())
+	_, err = s.db.ExecContext(ctx, `INSERT INTO accounts (id, name, token, created, connected) VALUES (?1, ?2, ?3, ?4, ?4)
+		ON CONFLICT (id) DO UPDATE SET name = excluded.name, token = excluded.token, connected = excluded.connected`, id, user.Username, sealed, s.now().Unix())
 	if err != nil {
 		return "", err
 	}
@@ -263,9 +265,9 @@ func (s *Store) saveLogin(ctx context.Context, token string) (string, error) {
 	return id, nil
 }
 
-// disconnect locks the account's storages, revokes the token and forgets it.
+// disconnect removes the account's storages from memory, revokes the token and forgets it.
 func (s *Store) disconnect(ctx context.Context, a account) error {
-	s.lockAll(a.ID)
+	s.unload(a.ID + "/")
 	if a.Token != "" {
 		if err := s.revoke(ctx, a.Token); err != nil {
 			return err
@@ -306,7 +308,7 @@ func (s *Store) deleteAccount(ctx context.Context, a account) error {
 			}
 		}
 		if a.Suspended {
-			_, err := tx.Exec(`UPDATE accounts SET name = id, token = NULL, accepted = NULL, budget = NULL WHERE id = ?`, a.ID)
+			_, err := tx.Exec(`UPDATE accounts SET name = id, token = NULL, accepted = NULL, budget = NULL, auto_lock = 0 WHERE id = ?`, a.ID)
 			return err
 		}
 		_, err := tx.Exec(`DELETE FROM accounts WHERE id = ?`, a.ID)
@@ -321,8 +323,8 @@ func (s *Store) startSession(ctx context.Context, account string) (string, error
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires < ?`, s.now().Unix()); err != nil {
 		return "", err
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions (hash, account, expires) VALUES (?, ?, ?)`,
-		hash(secret), account, s.now().Add(sessionTime).Unix())
+	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions (hash, account, expires, created) VALUES (?, ?, ?, ?)`,
+		hash(secret), account, s.now().Add(sessionTime).Unix(), s.now().Unix())
 	return secret, err
 }
 

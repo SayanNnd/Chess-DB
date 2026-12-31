@@ -256,7 +256,7 @@ func (s *Store) jobInfo(ctx context.Context, a account, j job) (jobInfo, error) 
 	case j.paused:
 		info.State = "paused"
 	case j.checked == j.parts():
-		info.State = "finishing" // waits until the storage is open
+		info.State = "finishing" // waits until the storage is in memory
 	case j.sent == j.parts():
 		info.State = "checking"
 	}
@@ -309,6 +309,8 @@ func (s *Store) round(ctx context.Context) (worked bool) {
 		log.Printf("tidy the index: %v", err)
 		return false
 	}
+	s.lockAllIdle(ctx)
+	s.sweep()
 	if err := s.saveAPIUse(ctx); err != nil {
 		log.Printf("save API use: %v", err)
 	}
@@ -488,14 +490,14 @@ func (s *Store) sendPart(ctx context.Context, a account, j job) error {
 }
 
 // finish adds a file that is completely on Lichess to the log. That needs the
-// key, so it waits until the storage is open.
+// key, so it waits until somebody opens the storage or a program uses it.
 func (s *Store) finish(ctx context.Context, a account, j job) (bool, error) {
 	release, err := s.hold(ctx, a.ID+"/"+j.storage)
 	if err != nil {
 		return false, err
 	}
 	defer release()
-	st, err := s.opened(a.ID, j.storage)
+	st, err := s.loaded(a.ID, j.storage)
 	if err != nil {
 		return false, nil
 	}

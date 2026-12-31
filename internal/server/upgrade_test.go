@@ -1,15 +1,12 @@
 package server
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
-
-	"github.com/SayanNnd/Chess-DB/codec"
 )
 
 // oldIndex makes a data folder like earlier versions left it.
@@ -37,40 +34,29 @@ const plainSchema = `CREATE TABLE entries (key TEXT PRIMARY KEY, content_type TE
 		digest BLOB NOT NULL, games TEXT NOT NULL, study TEXT NOT NULL DEFAULT '', stored INTEGER);
 	CREATE TABLE studies (id TEXT PRIMARY KEY, owner TEXT NOT NULL)`
 
+// An index with values from before storages starts, keeps its rows and touches
+// nothing else.
 func TestUpgrade(t *testing.T) {
-	value := []byte("on lichess")
-	sum := sha256.Sum256(value)
-	digest := "x'" + hex.EncodeToString(sum[:]) + "'"
 	for name, c := range map[string]struct {
 		statements []string
 		token      string
-		keys       []string
+		rows       int
 	}{
 		"projects": {[]string{projectsSchema, `INSERT INTO studies VALUES ('oldstudy', 1, 'Tester')`,
-			`INSERT INTO entries VALUES (1, '12', 'text/plain', 10, ` + digest + `, '["CHAPTERS"]', 'oldstudy')`,
-			`INSERT INTO entries VALUES (2, '12', 'text/plain', 10, ` + digest + `, '["CHAPTERS"]', 'oldstudy')`,
-			`INSERT INTO entries VALUES (1, 'fun', 'text/plain', 5, x'00', '["local"]', '')`}, "lichess-1.token", []string{"12", "other:12"}},
+			`INSERT INTO entries VALUES (1, 'a', 'text/plain', 10, x'00', '["one"]', 'oldstudy'), (2, 'a', 'text/plain', 10, x'00', '["two"]', 'oldstudy'),
+				(1, 'b', 'text/plain', 5, x'00', '["local"]', '')`}, "lichess-1.token", 3},
 		"no projects": {[]string{plainSchema, `INSERT INTO studies VALUES ('oldstudy', 'Tester')`,
-			`INSERT INTO entries VALUES ('12', 'text/plain', 10, ` + digest + `, '["CHAPTERS"]', 'oldstudy', NULL)`}, "lichess.token", []string{"12"}},
+			`INSERT INTO entries VALUES ('a', 'text/plain', 10, x'00', '["one"]', 'oldstudy', NULL)`}, "lichess.token", 1},
 		"before Lichess": {[]string{`CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT);
 			CREATE TABLE entries (project_id INTEGER, key TEXT, content_type TEXT, size INTEGER, digest BLOB, games TEXT);
-			INSERT INTO entries VALUES (1, 'fun', 'text/plain', 5, x'00', '["local"]')`}, "", nil},
+			INSERT INTO entries VALUES (1, 'b', 'text/plain', 5, x'00', '["local"]')`}, "", 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := start(t)
 			e.stop()
 			e.config.Dir = t.TempDir()
-			study := &fakeStudy{name: "Chess-DB", owner: "Tester"}
-			var ids []string
-			for _, game := range codec.Encode(value) {
-				id := e.f.id()
-				study.chapters = append(study.chapters, fakeChapter{id, strings.TrimSpace(game)})
-				ids = append(ids, id)
-			}
+			study := &fakeStudy{name: "Chess-DB", owner: "Tester", chapters: []fakeChapter{{"one", "1. e4 *"}, {"two", "1. d4 *"}}}
 			e.f.studies["oldstudy"] = study
-			for i := range c.statements {
-				c.statements[i] = strings.ReplaceAll(c.statements[i], "CHAPTERS", strings.Join(ids, `","`))
-			}
 			oldIndex(t, e, c.statements...)
 			local := filepath.Join(e.config.Dir, "games", "local.pgn")
 			os.MkdirAll(filepath.Dir(local), 0o700)
@@ -89,39 +75,51 @@ func TestUpgrade(t *testing.T) {
 			if copies, _ := filepath.Glob(filepath.Join(e.config.Dir, "index-before-upgrade-*.db")); len(copies) != 1 {
 				t.Errorf("%d copies of the index", len(copies))
 			}
+			if n := e.number(`SELECT count(*) FROM old_entries`); n != c.rows {
+				t.Errorf("%d rows left, want %d", n, c.rows)
+			}
 			if _, err := os.Stat(local); err != nil {
 				t.Error("a local game file is gone")
 			}
 			if c.token == "" {
 				e.want("GET", "/v1/me", nil, 200, `"connected":false`)
-				return
-			}
-			if _, err := os.Stat(filepath.Join(e.config.Dir, c.token)); err == nil {
-				t.Error("the old login file is still there")
-			}
-			e.want("GET", "/v1/me", nil, 200, `"user":"Tester"`)
-			var list []oldValue
-			json.Unmarshal([]byte(e.want("GET", "/v1/old", nil, 200)), &struct{ Values *[]oldValue }{&list})
-			if len(list) != len(c.keys) {
-				t.Fatalf("%+v", list)
-			}
-			for i, v := range list {
-				if v.Key != c.keys[i] {
-					t.Errorf("key %q, want %q", v.Key, c.keys[i])
+			} else {
+				if _, err := os.Stat(filepath.Join(e.config.Dir, c.token)); err == nil {
+					t.Error("the old login file is still there")
 				}
-				path := "/v1/old/" + string(rune('0'+v.ID))
-				e.want("GET", path, nil, 200, string(value))
-				e.want("GET", path+"/games", nil, 200, `"san"`)
+				e.want("GET", "/v1/me", nil, 200, `"user":"Tester"`)
 			}
-			e.want("POST", "/v1/accept", nil, 204)
+			e.connect("Tester")
 			e.create("New") // must leave the old study alone
-			if len(study.chapters) != len(ids) || e.f.count("DELETE") != 0 {
+			e.work()
+			if len(study.chapters) != 2 || slices.ContainsFunc(e.f.calls, func(c string) bool { return strings.HasPrefix(c, "DELETE /api/study") }) {
 				t.Error("the old study changed")
 			}
-			e.connect("Second")
-			if out := e.want("GET", "/v1/old", nil, 200); strings.Contains(out, "12") {
-				t.Error("another account sees the old values")
-			}
 		})
+	}
+}
+
+// Version 2 had storages, and a table of old values that stays.
+func TestUpgradeFromVersion2(t *testing.T) {
+	e := linked(t)
+	path, key := e.create("A")
+	e.sql(path, `CREATE TABLE t (x)`)
+	for _, s := range []string{`ALTER TABLE accounts DROP COLUMN auto_lock`, `ALTER TABLE accounts DROP COLUMN connected`, `ALTER TABLE sessions DROP COLUMN created`, `ALTER TABLE storages DROP COLUMN api_box`,
+		`CREATE TABLE old_values (id INTEGER PRIMARY KEY, key TEXT)`, `INSERT INTO old_values VALUES (1, 'kept')`, `PRAGMA user_version = 2`} {
+		if _, err := e.store.db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := OpenIndex(e.config.Dir); err == nil {
+		t.Error("the operator's commands opened an index that was not upgraded")
+	}
+	e.restart()
+	e.restart()
+	e.want("PUT", "/v1/settings", map[string]int{"autoLock": 10}, 204)
+	e.want("GET", "/v1/account", nil, 200, `"user":"Tester"`)
+	e.want("POST", "/v1/open", map[string]string{"key": key}, 200)
+	e.rows(path, `SELECT count(*) FROM t`, `[[0]]`)
+	if e.number(`SELECT count(*) FROM old_values WHERE key = 'kept'`) != 1 {
+		t.Error("an old value is gone")
 	}
 }
