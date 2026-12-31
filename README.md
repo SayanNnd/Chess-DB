@@ -90,18 +90,18 @@ The exact format is in [docs/plan.md](docs/plan.md).
 
 ## Big files, slowly
 
-A file of 1 MiB takes about 11,000 games, and Lichess accepts 1,000 a day. Chess-DB sends such a file over weeks, and that is the interesting part:
+A 1 MiB file of incompressible data takes about 11,000 games. Chess-DB can send it across multiple days.
 
 - The file is compressed, encrypted and cut into blocks once. The encrypted blocks wait on disk or in an S3 bucket.
-- A worker sends a pack every day, within a budget that leaves room for normal use. All users take turns.
+- Large uploads add load to Lichess and can use the entire account budget. Confirm once before sending a batch. Lower the budget in Settings to reserve games for other writes. The worker takes turns across accounts.
 - It needs neither the key nor the user. A restart continues where it stopped. After a crash it looks on Lichess for the last block before sending it again, so none is missing or doubled.
 - At the end it reads every block a second time and compares checksums, and only then adds the file.
 
 | Random bytes, which do not compress | Games | Days | Requests |
 | --- | --- | --- | --- |
-| 10 KB | 105 | at once | 8 |
-| 100 KB | 1,040 | 3 | 78 |
-| 1 MiB | 10,850 | 28 | 782 |
+| 10 KB | 108 | at once | 8 |
+| 100 KB | 1,033 | 2 | 78 |
+| 1 MiB | 10,855 | 12 | 782 |
 
 Text compresses well: this project's 7.6 KB earlier README took 36 games instead of 77.
 
@@ -109,7 +109,7 @@ This shows an idea and is not for moving files around. Please do not use it for 
 
 ## Limits
 
-Per account, unless noted: 1 MiB per file, 5 MiB in total, 500 games in 24 hours of which a big file may use 400, 5 storages of which 3 open, one big file at a time, 2 MiB per database, 60 API requests a minute. A whole server sends at most 2,000 games in 24 hours, and one request at a time. After a "too many requests" reply it is silent for a minute.
+Each account gets 1,000 games per rolling 24 hours, shared by large uploads and other writes. The defaults allow 1 MiB per file, 5 MiB total, 5 storages with 3 open, one big file at a time, 2 MiB per database and 60 API requests a minute. The server has no shared daily cap by default. It sends one Lichess request at a time and pauses for a minute after a "too many requests" reply.
 
 Deleting a file frees its space. Deleting rows does not, because the history is kept.
 
@@ -161,3 +161,18 @@ The tests use a fake Lichess and never the real site. [AGENTS.md](AGENTS.md) des
 Its [public API](https://www.chess.com/news/view/published-data-api) is read-only, and its [rules](https://www.chess.com/legal/fair-play) require every move to be your own.
 
 Not affiliated with Lichess or Chess.com.
+
+## Chess piece credits
+
+[Colin M. L. Burnett (Cburnett)](https://commons.wikimedia.org/wiki/User:Cburnett) created the [standard chess pieces on Wikimedia Commons](https://commons.wikimedia.org/wiki/Category:SVG_chess_pieces/Standard). The original artwork and the [combined SVG sprite](internal/server/web/pieces.svg) are licensed under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). Chess-DB combines the 12 SVGs into symbols, normalizes their attributes and uses the original shapes and colors.
+
+Source files for White and Black
+
+| Piece | White | Black |
+| --- | --- | --- |
+| King | [Chess_klt45.svg](https://commons.wikimedia.org/wiki/File:Chess_klt45.svg) | [Chess_kdt45.svg](https://commons.wikimedia.org/wiki/File:Chess_kdt45.svg) |
+| Queen | [Chess_qlt45.svg](https://commons.wikimedia.org/wiki/File:Chess_qlt45.svg) | [Chess_qdt45.svg](https://commons.wikimedia.org/wiki/File:Chess_qdt45.svg) |
+| Rook | [Chess_rlt45.svg](https://commons.wikimedia.org/wiki/File:Chess_rlt45.svg) | [Chess_rdt45.svg](https://commons.wikimedia.org/wiki/File:Chess_rdt45.svg) |
+| Bishop | [Chess_blt45.svg](https://commons.wikimedia.org/wiki/File:Chess_blt45.svg) | [Chess_bdt45.svg](https://commons.wikimedia.org/wiki/File:Chess_bdt45.svg) |
+| Knight | [Chess_nlt45.svg](https://commons.wikimedia.org/wiki/File:Chess_nlt45.svg) | [Chess_ndt45.svg](https://commons.wikimedia.org/wiki/File:Chess_ndt45.svg) |
+| Pawn | [Chess_plt45.svg](https://commons.wikimedia.org/wiki/File:Chess_plt45.svg) | [Chess_pdt45.svg](https://commons.wikimedia.org/wiki/File:Chess_pdt45.svg) |

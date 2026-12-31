@@ -57,7 +57,7 @@ export function createBoard() {
         prefs.coordinates && n > 55 && h('span', { class: 'file' }, FILES[col]));
       if (piece !== ' ') {
         const kind = piece.toLowerCase();
-        cell.append(sprite(`/pieces.svg#${kind}`, piece === kind ? 'piece b' : 'piece'));
+        cell.append(sprite(`/pieces.svg#${piece}`, 'piece'));
         placed[piece === kind ? 'Black' : 'White'].push(`${NAMES[kind]} ${FILES[col]}${8 - row}`);
       }
       cells[i] = cell;
@@ -67,7 +67,7 @@ export function createBoard() {
     if (Math.abs(step) === 1 && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
       let [from, to] = game.moves[Math.max(ply, last.ply) - 1].uci.match(/../g).map(square);
       if (step < 0) [from, to] = [to, from];
-      const sign = flipped ? -125 : 125; // a piece is 80% of a square
+      const sign = flipped ? -100 : 100;
       cells[to].querySelector('.piece')?.animate(
         [{ transform: `translate(${(from % 8 - to % 8) * sign}%, ${((from >> 3) - (to >> 3)) * sign}%)`, zIndex: 2 }, { transform: 'none', zIndex: 2 }],
         { duration: Math.min(180, prefs.speed * .6), easing: 'ease-out' });

@@ -102,9 +102,9 @@ What this project allows. The server enforces all of it, for the dashboard and t
 | --- | --- |
 | One file, original size | 1 MiB (1,048,576 bytes) |
 | Everything in one account * | 5 MiB (5,242,880 bytes) |
-| Games per user in 24 hours * | 500 |
-| Part of that a big file may use | 400, can be lowered by the user |
-| Games in 24 hours, whole server * | 2,000 |
+| Games per user in 24 hours * | 1,000 |
+| Part of that a big file may use | All 1,000 unless the user sets a lower budget |
+| Games in 24 hours, whole server * | No cap by default (0) |
 | Storages per account * | 5 |
 | Storages open in the dashboard, per account | 3 |
 | Storages in memory for programs only, whole server | 16, each for 15 minutes after the last request |
@@ -227,7 +227,8 @@ Acceptance: user A reaches nothing of user B by any route, sessions and forged r
 
 ### 8. Big files
 
-- The user sends the file once. The server compresses, encrypts and cuts it into blocks once, and stages the encrypted blocks: in an S3-compatible bucket when hosted, in the data folder when local. Then a worker sends a pack every day within its share of the daily games, so that normal writes still work.
+- Before sending a batch with a large file, the dashboard asks once for confirmation and warns about load on Lichess and exhausting the shared account budget. API clients opt in with `queue=1`.
+- The server compresses, encrypts and stages the blocks once in an S3-compatible bucket when hosted or in the data folder when local. A worker sends a pack each day. Users can lower the large-file budget to reserve games for other writes.
 - Nothing needs the key or the user while sending, so it continues after a restart, with the storage locked. The last step, adding the file to the log, waits until somebody opens the storage or a program uses it.
 - Each block is marked before it is sent and read back after. After a crash, the worker looks on Lichess for the marked block before sending again, so none is missing or doubled.
 - Until it is finished, the file downloads from staging and is marked as not fully on Lichess, and recovery elsewhere cannot restore it. The staged copy is deleted only after all blocks were read back again and the whole file's checksum matches.
@@ -249,10 +250,11 @@ Acceptance: any earlier commit equals the image at that time; writes to it are r
 
 **Direction.** A database console: quiet, dense, exact. The game is the only decoration.
 
-- Dark first, on near-black neutral grey, with thin lines instead of filled boxes. A light theme with the same care. System, light or dark.
+- The site and API docs default to dark on the first visit. Keep saved System, Light and Dark choices across visits.
 - One accent, amber, for the main action, the selection and the data. Green, red and orange only for states.
-- Figtree for text and IBM Plex Mono for code, numbers and moves, both served from here under the Open Font License. Icons and chess pieces from Lucide (ISC), as two SVG sprites.
+- Figtree for text and IBM Plex Mono for code, numbers and moves, both served from here under the Open Font License. Separate local SVG sprites for interface icons and the 12 chess pieces. Piece credits are in the README.
 - One set of parts: button, input, table, tabs, dialog, toast, menu, badge, code block with copy, empty state, skeleton. One spacing step of 4 px, small radii, 13 to 14 px text in the console.
+- Use balanced button padding and square icon controls. Center the demo's Play, Pause and Play again labels without reserving icon space.
 - Motion only to explain: the piece that moves, the bits that light up, a menu that opens. None of it when the system asks for less.
 - No framework, no build step, no other website contacted. Plain modules, a few KB each, cached by content.
 

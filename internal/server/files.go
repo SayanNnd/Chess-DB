@@ -285,7 +285,10 @@ func (s *Store) putFile(ctx context.Context, a account, id, name, contentType st
 	if err != nil {
 		return u, err
 	}
-	left := min(s.limits.UserGames-today.Games, s.limits.ServerGames-today.Server)
+	left := s.limits.UserGames - today.Games
+	if s.limits.ServerGames > 0 {
+		left = min(left, s.limits.ServerGames-today.Server)
+	}
 	u.Left = max(0, left)
 	if !u.Direct {
 		first := min(max(0, min(a.Budget-today.Big, left)), u.Games)
@@ -319,7 +322,7 @@ func (s *Store) putFile(ctx context.Context, a account, id, name, contentType st
 	}
 	if !queue {
 		return u, &Error{Status: http.StatusRequestEntityTooLarge, Code: "needs_queue", Message: fmt.Sprintf(
-			"this file takes %d games and about %d days to send. Repeat the request with ?queue=1 to agree to that", u.Games, u.Days)}
+			"this file takes %d games (estimated days: %d). Large imports add load to Lichess and can exhaust your daily quota. Repeat the request with ?queue=1 to confirm", u.Games, u.Days)}
 	}
 	u.Queued = f.id
 	return u, s.enqueue(ctx, a, st, f, blocks, grow)

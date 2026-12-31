@@ -32,6 +32,7 @@ func TestHostedRefusesToStart(t *testing.T) {
 		"S3 over http":   func(c *Config) { c.S3 = S3Config{"http://s3.example", "", "b", "i", "s"} },
 		"no limits":      func(c *Config) { c.Limits = Limits{} },
 		"over Lichess":   func(c *Config) { c.Limits.UserGames = 1001 },
+		"negative cap":   func(c *Config) { c.Limits.ServerGames = -1 },
 		"Lichess http":   func(c *Config) { c.LichessURL = "http://lichess.org" },
 	} {
 		c := good
@@ -118,10 +119,10 @@ func TestHostedAccounts(t *testing.T) {
 		t.Errorf("turns %s", owners)
 	}
 
-	// The whole server has a limit too.
+	// An operator may opt into a shared limit.
 	e.store.limits.ServerGames = e.number(`SELECT sum(games) FROM usage`) + 5
 	e.want("PUT", bob+"/files/x", noise(3000), 429, "whole server")
-	e.store.limits.ServerGames = 2000
+	e.store.limits.ServerGames = 0
 
 	// Leaving takes the data along but not the limits.
 	used := e.number(`SELECT sum(games) FROM usage WHERE account = 'bob'`)
@@ -314,7 +315,7 @@ func TestAccountAndSettings(t *testing.T) {
 		want int
 	}{
 		{map[string]int{"autoLock": 4}, 400}, {map[string]int{"autoLock": -1}, 400}, {map[string]int{"autoLock": maxAutoLock + 1}, 400}, {map[string]int{"autoLock": 5}, 204},
-		{map[string]int{"bigGames": 62}, 400}, {map[string]int{"bigGames": 401}, 400}, {map[string]int{"bigGames": 63}, 204}, {[]byte("{"), 400},
+		{map[string]int{"bigGames": 62}, 400}, {map[string]int{"bigGames": 1001}, 400}, {map[string]int{"bigGames": 63}, 204}, {[]byte("{"), 400},
 		{map[string]int{"autoLock": 60, "bigGames": 9999}, 400},
 	} {
 		e.want("PUT", "/v1/settings", c.body, c.want)
@@ -329,7 +330,7 @@ func TestAccountAndSettings(t *testing.T) {
 		t.Errorf("%+v", s)
 	}
 	e.user = "Alice"
-	e.want("GET", "/v1/me", nil, 200, `"autoLock":30`, `"bigGames":400`)
+	e.want("GET", "/v1/me", nil, 200, `"autoLock":30`, `"bigGames":1000`)
 
 	// A second browser, then out of both. Bob stays signed in.
 	first := e.cookies["Alice"]

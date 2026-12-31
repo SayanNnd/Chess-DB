@@ -22,8 +22,7 @@ import (
 type Limits struct {
 	AccountBytes int64 // everything in one account
 	UserGames    int   // per account in 24 hours
-	BigGames     int   // part of UserGames that big files may use
-	ServerGames  int   // for everyone in 24 hours
+	ServerGames  int   // optional cap for everyone in 24 hours, zero disables it
 	Storages     int   // per account
 	Requests     int   // API requests per account and minute
 }
@@ -53,11 +52,11 @@ type Config struct {
 }
 
 // DefaultLimits are the ones docs/plan.md lists.
-var DefaultLimits = Limits{AccountBytes: 5 << 20, UserGames: 500, BigGames: 400, ServerGames: 2000, Storages: 5, Requests: 60}
+var DefaultLimits = Limits{AccountBytes: 5 << 20, UserGames: 1000, Storages: 5, Requests: 60}
 
 func (c Config) check() error {
 	l := c.Limits
-	if l.AccountBytes < 1 || l.UserGames < blockGames || l.BigGames < blockGames || l.ServerGames < blockGames || l.Storages < 1 || l.Requests < 1 {
+	if l.AccountBytes < 1 || l.UserGames < blockGames || (l.ServerGames != 0 && l.ServerGames < blockGames) || l.Storages < 1 || l.Requests < 1 {
 		return fmt.Errorf("the limits are too low: a block takes up to %d games", blockGames)
 	}
 	if l.UserGames > 1000 {
@@ -368,7 +367,7 @@ func (s *Store) room(ctx context.Context, a account, games int, big bool) error 
 	}{
 		{u.Games, s.limits.UserGames, "your account", `account = ?`, []any{a.ID}, true},
 		{u.Big, a.Budget, "big files in your account", `account = ? AND big`, []any{a.ID}, big},
-		{u.Server, s.limits.ServerGames, "this whole server", `true`, nil, true},
+		{u.Server, s.limits.ServerGames, "this whole server", `true`, nil, s.limits.ServerGames > 0},
 	} {
 		if !l.on || l.used+games <= l.limit {
 			continue

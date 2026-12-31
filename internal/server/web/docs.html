@@ -704,6 +704,7 @@ fmt.Printf("%s\n", content)</pre>
 <section id="big-files">
 <div class="prose">
 <h2>Big files</h2>
+<p>Large imports add load to Lichess. A queued file can use your entire daily game allowance and delay other writes. Lower the large-file budget in Settings to reserve games. Use <code>dry=1</code> to preview the cost before confirming with <code>queue=1</code>.</p>
 <p>A file of more than 16 KiB after compression does not fit in a normal request. Without <code>queue=1</code> you get status 413 with the code <code>needs_queue</code>, and the message says how many games and days it takes.</p>
 <p>With <code>queue=1</code> the server keeps an encrypted copy and sends a part of it every day. The answer has status 202, and the file can be read right away. One big file at a time can be on its way for each account. Follow, pause or cancel it in the dashboard.</p>
 </div>
@@ -782,7 +783,7 @@ if errors.As(err, &amp;failed) {
 <div class="examples" data-label="Response">
 <pre data-lang="json" data-name="Response">{
   "code": "daily_limit",
-  "error": "this needs 12 games, and your account has 3 of 500 left today. There is room again at 2027-01-01T08:01:00Z",
+  "error": "this needs 12 games, and your account has 3 of 1000 left today. There is room again at 2027-01-01T08:01:00Z",
   "retryAt": "2027-01-01T08:01:00Z"
 }</pre>
 </div>
@@ -828,9 +829,9 @@ if errors.As(err, &amp;failed) {
 <p>The limits are low on purpose. Lichess is a free service that runs on donations, and this project should never be a burden to it. Working around them, for example with several accounts, gets an account suspended.</p>
 <div class="scroll"><table><thead><tr><th scope="col">Limit</th><th scope="col">Value</th></tr></thead><tbody>
 <tr><td>Requests</td><td>60 a minute for each account</td></tr>
-<tr><td>Chess games</td><td>500 in 24 hours for each account</td></tr>
-<tr><td>Of those, for big files</td><td>400 in 24 hours</td></tr>
-<tr><td>Everyone on this server</td><td>2,000 games in 24 hours</td></tr>
+<tr><td>Chess games</td><td>1000 in 24 hours for each account</td></tr>
+<tr><td>Of those, for big files</td><td>1000 in 24 hours</td></tr>
+<tr><td>Everyone on this server</td><td>No shared daily cap by default</td></tr>
 <tr><td>One file</td><td>1 MiB</td></tr>
 <tr><td>One file without the queue</td><td>16 KiB after compression</td></tr>
 <tr><td>One database</td><td>2 MiB</td></tr>

@@ -67,7 +67,7 @@ export async function accountPage(signal) {
       h('dl', { class: 'usage' }, [['Games in the last 24 hours', usage.games, limits.games, String],
         ['Of those, for big files', usage.bigGames, limits.bigGames, String],
         ['New Lichess studies in 24 hours', usage.studies, limits.studies, String],
-        ['Games of everyone on this server', usage.serverGames, limits.serverGames, n => n.toLocaleString()],
+        ...(limits.serverGames ? [['Games of everyone on this server', usage.serverGames, limits.serverGames, n => n.toLocaleString()]] : []),
         ['Storages', me.storages.length, limits.storages, String],
         ['Big files on their way', me.jobs.length, 1, String]].map(([label, used, limit, text]) =>
         h('div', {}, h('dt', {}, label), h('dd', { class: 'num' }, `${text(used)} / ${text(limit)}`), meter(used, limit, label)))),
@@ -151,7 +151,7 @@ export function settingsPage() {
       line('Lock storages automatically', 'Locks an open storage in the dashboard when you have not used it for a while.', lock),
       callout(['You need the storage key to open it again. This is about the dashboard only: programs with an API key go on at any time. To stop them, revoke the key in the settings of the storage.'])),
     panel('Big files', { note: 'kept on the server' },
-      line('Games a day for big files', `A big file may use this many of your ${limits.games} games a day, from 63 to ${limits.maxBigGames}. The rest stays free for normal writes.`,
+      line('Games a day for big files', `Big files share your daily limit of ${limits.games.toLocaleString()} games. Set a lower budget to reserve games for other writes. Minimum 63.`,
         h('form', { class: 'row', onsubmit: async event => {
           event.preventDefault();
           try { await api('PUT', 'settings', { bigGames: games.valueAsNumber }); toast('Saved.'); await refresh(); } catch (err) { toast(err.message, true); }

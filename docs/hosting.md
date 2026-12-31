@@ -52,8 +52,8 @@ They come from the environment. [deploy/chessdb.env.example](../deploy/chessdb.e
 | `CHESSDB_S3_REGION` | for a bucket | The middle part of that address, such as `us-east-005` |
 | `CHESSDB_S3_BUCKET` | for a bucket | The bucket's name |
 | `CHESSDB_S3_KEY_ID`, `CHESSDB_S3_SECRET` | for a bucket | The application key |
-| `CHESSDB_GAMES_PER_USER` | no | 500 in 24 hours, at most 1000 |
-| `CHESSDB_GAMES_PER_SERVER` | no | 2000 in 24 hours |
+| `CHESSDB_GAMES_PER_USER` | no | 1,000 per rolling 24 hours, also the maximum. Large files share this allowance. |
+| `CHESSDB_GAMES_PER_SERVER` | no | 0 disables the shared cap (default). Set at least 63 to cap all users together. |
 | `CHESSDB_ACCOUNT_BYTES` | no | 5242880 |
 | `CHESSDB_STORAGES` | no | 5 per account |
 | `CHESSDB_REQUESTS` | no | 60 API requests, and 60 reads from Lichess, per account and minute |
@@ -146,13 +146,7 @@ What Lichess counts, from its [source code](https://github.com/lichess-org/lila/
 
 So the daily limits belong to each user's own account, but the pace belongs to the server. Chess-DB sends one request at a time for everyone together.
 
-The server's own limit of 2,000 games a day decides how many people fit:
-
-- 4 people who each use all of their 500 games every day.
-- About 5 big files on their way at once, at 400 games a day each.
-- 40 people with ten small database writes of about 5 games a day.
-
-Start with fewer than ten. More users are not a reason to raise the limit without asking Lichess.
+There is no shared daily cap by default. For 60 accounts, the individual limits add up to 60,000 games per rolling 24 hours. Actual throughput depends on Lichess response times and rate limits. Agree on the intended load with Lichess before inviting users. Set `CHESSDB_GAMES_PER_SERVER` if you need a shared ceiling.
 
 ## What was checked for security
 
@@ -188,9 +182,9 @@ Send it yourself, from your own address, to `contact@lichess.org`, the contact i
 >
 > What it would send at most:
 >
-> - 2,000 imported games a day for the whole server, together about 2.5 MB of PGN, in imports of up to 63 games
-> - 500 games a day per user, and 28 new studies a day per user
-> - about 150 requests a day if that is all big files, and up to a few thousand in the worst case of many tiny writes, plus reads when a user opens their data
+> - Up to 1,000 games and 28 new studies per user in 24 hours, in batches of up to 63 games.
+> - No shared daily limit by default. With 60 invited accounts the maximum would be 60,000 games per day. I can set a lower shared limit if needed.
+> - Each batch needs an import and a verification read. Small writes and reads of stored data can add many requests.
 > - always one request at a time for the whole server, with a full minute of pause after a 429
 > - 5 MB of data per user in total, which is at most about 55,000 games
 >

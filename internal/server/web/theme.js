@@ -4,7 +4,10 @@
   try { prefs = JSON.parse(localStorage.getItem('chessdb')) ?? {}; } catch { /* no storage, or not ours */ }
   const { classList, dataset } = document.documentElement;
   const system = matchMedia('(prefers-color-scheme: light)');
-  const paint = () => { dataset.theme = ['light', 'dark'].includes(prefs.theme) ? prefs.theme : system.matches ? 'light' : 'dark'; };
+  const paint = () => {
+    const light = prefs.theme === 'light' || (prefs.theme === 'system' && system.matches);
+    dataset.theme = light ? 'light' : 'dark';
+  };
   paint();
   system.addEventListener('change', paint);
   dataset.board = prefs.board ?? 'slate';

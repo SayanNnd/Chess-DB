@@ -64,7 +64,8 @@ function demo() {
   }
   function drawPlay() {
     const had = playSlot.contains(document.activeElement);
-    playSlot.replaceChildren(button(timer ? 'Pause' : at === steps.length - 1 ? 'Play again' : 'Play', { icon: timer ? 'pause' : 'play', onclick: () => { if (timer) stop(); else play(true); } }));
+    const label = timer ? 'Pause' : at === steps.length - 1 ? 'Play again' : 'Play';
+    playSlot.replaceChildren(button(label, { onclick: () => { if (timer) stop(); else play(true); } }));
     if (had) playSlot.firstChild.focus();
   }
   function play(asked) {
@@ -142,7 +143,7 @@ curl ${location.origin}/api/v1/files/notes/hello.txt \\
     h('section', { class: 'block', id: 'limits' },
       h('h2', {}, 'Small on purpose'),
       h('p', { class: 'lead' }, 'Lichess is free and runs on donations. The limits keep this experiment from being a burden, and working around them gets an account suspended.'),
-      h('dl', { class: 'numbers' }, [['5 MiB', 'for an account'], ['1 MiB', 'for one file'], ['500', 'games a day'], ['5', 'storages']].map(([n, text]) => h('div', {}, h('dt', {}, text), h('dd', {}, n))))),
+      h('dl', { class: 'numbers' }, [['5 MiB', 'for an account'], ['1 MiB', 'for one file'], ['1,000', 'games a day'], ['5', 'storages']].map(([n, text]) => h('div', {}, h('dt', {}, text), h('dd', {}, n))))),
 
     h('section', { class: 'block pair top' },
       h('div', {}, h('h2', {}, 'What this server keeps'), h('p', {}, 'Your data lives on Lichess, encrypted. The server needs a little to find it again.')), keeps(me)),

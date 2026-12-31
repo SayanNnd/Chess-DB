@@ -493,8 +493,8 @@ func (h handler) settings(w http.ResponseWriter, r *http.Request, a account) err
 	if err := h.json(w, r, &in); err != nil {
 		return err
 	}
-	if n := in.BigGames; n != nil && (*n < blockGames || *n > h.limits.BigGames) {
-		return &Error{Status: http.StatusBadRequest, Message: fmt.Sprintf("choose between %d and %d games a day", blockGames, h.limits.BigGames)}
+	if n := in.BigGames; n != nil && (*n < blockGames || *n > h.limits.UserGames) {
+		return &Error{Status: http.StatusBadRequest, Message: fmt.Sprintf("choose between %d and %d games a day", blockGames, h.limits.UserGames)}
 	}
 	if n := in.AutoLock; n != nil && *n != 0 && (*n < minAutoLock || *n > maxAutoLock) {
 		return &Error{Status: http.StatusBadRequest, Message: fmt.Sprintf("choose between %d and %d minutes, or 0 for never", minAutoLock, maxAutoLock)}

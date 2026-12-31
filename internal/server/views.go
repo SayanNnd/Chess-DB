@@ -175,7 +175,7 @@ func (s *Store) dashboard(ctx context.Context, a account, out map[string]any) er
 	}
 	out["usage"] = use
 	out["limits"] = map[string]any{
-		"games": s.limits.UserGames, "bigGames": a.Budget, "maxBigGames": s.limits.BigGames, "studies": maxNewStudies, "serverGames": s.limits.ServerGames,
+		"games": s.limits.UserGames, "bigGames": a.Budget, "maxBigGames": s.limits.UserGames, "studies": maxNewStudies, "serverGames": s.limits.ServerGames,
 		"bytes": s.limits.AccountBytes, "file": MaxFileBytes, "direct": directBytes, "database": maxDatabaseBytes,
 		"storages": s.limits.Storages, "openStorages": maxOpenStorages, "requests": s.limits.Requests,
 	}

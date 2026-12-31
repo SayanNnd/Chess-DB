@@ -78,14 +78,14 @@ func (s *Store) account(ctx context.Context, id string) (account, error) {
 	a := account{ID: id}
 	var sealed []byte
 	err := s.db.QueryRowContext(ctx, `SELECT name, token, accepted IS NOT NULL, suspended, coalesce(budget, ?), auto_lock FROM accounts WHERE id = ?`,
-		s.limits.BigGames, id).Scan(&a.Name, &sealed, &a.Accepted, &a.Suspended, &a.Budget, &a.AutoLock)
+		s.limits.UserGames, id).Scan(&a.Name, &sealed, &a.Accepted, &a.Suspended, &a.Budget, &a.AutoLock)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, errSignIn
 	}
 	if err != nil {
 		return a, err
 	}
-	a.Budget = min(a.Budget, s.limits.BigGames)
+	a.Budget = min(a.Budget, s.limits.UserGames)
 	if sealed != nil {
 		s.mu.Lock()
 		known := s.tokens[id]

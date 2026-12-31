@@ -139,6 +139,7 @@ export function toast(text, isError = false) {
   area.append(node);
   for (const old of [...area.children].slice(0, -1)) if (old.textContent === node.textContent || area.childElementCount > 3) old.remove();
   setTimeout(close, isError ? 12000 : 5000);
+  return close;
 }
 
 export const oops = err => { if (err.name !== 'AbortError') toast(err.message, true); };
@@ -225,7 +226,7 @@ export function menu(anchor, items) {
 
 // ---- Preferences of this browser ----
 
-const DEFAULTS = { theme: 'system', board: 'slate', coordinates: true, side: 'white', speed: 700, editorSize: 13, rows: 100 };
+const DEFAULTS = { theme: 'dark', board: 'slate', coordinates: true, side: 'white', speed: 700, editorSize: 13, rows: 100 };
 export const prefs = { ...DEFAULTS };
 try { Object.assign(prefs, JSON.parse(localStorage.getItem('chessdb'))); } catch { /* the defaults */ }
 

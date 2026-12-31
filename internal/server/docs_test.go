@@ -128,7 +128,7 @@ func TestDocsLimits(t *testing.T) {
 	l := DefaultLimits
 	for _, want := range []string{
 		fmt.Sprintf("%d a minute for each account", l.Requests), fmt.Sprintf("%d in 24 hours for each account", l.UserGames),
-		fmt.Sprintf("<td>%d in 24 hours</td>", l.BigGames), fmt.Sprintf("%d,%03d games in 24 hours", l.ServerGames/1000, l.ServerGames%1000),
+		fmt.Sprintf("<td>%d in 24 hours</td>", l.UserGames), "No shared daily cap by default",
 		fmt.Sprintf("%d MiB in %d storages", l.AccountBytes>>20, l.Storages), fmt.Sprintf("<td>One file</td><td>%d MiB</td>", MaxFileBytes>>20),
 		fmt.Sprintf("<td>One database</td><td>%d MiB</td>", maxDatabaseBytes>>20), fmt.Sprintf("%d KiB of changes", maxCommitBytes>>10),
 		fmt.Sprintf("%d KiB after compression", directBytes>>10), fmt.Sprintf("%.0f seconds", sqlTime.Seconds()),

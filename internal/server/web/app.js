@@ -79,6 +79,7 @@ function drawFrame() {
   side.replaceChildren(...sidebar().flat().filter(Boolean));
   if (focus !== false) side.querySelectorAll('a, button')[focus]?.focus();
   path.replaceChildren(...crumbs());
+  userButton.setAttribute('aria-label', `Account menu for ${app.me.user}`);
   userButton.replaceChildren(icon('user'), h('span', {}, app.me.user), icon('chevron-down'));
 }
 

@@ -68,6 +68,29 @@ func (e *env) job() (j jobInfo) {
 	return j
 }
 
+func TestSharedAccountBudget(t *testing.T) {
+	e := linked(t)
+	path, _ := e.create("A")
+	if _, err := e.store.db.Exec(`INSERT INTO usage VALUES ('alice', ?1, 1000, 0, 0), ('bob', ?1, 1000, 0, 0)`, testStart.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	left := 1000 - len(e.f.ours())
+	data := noise(100_000)
+	calls := e.f.count("")
+	e.want("PUT", path+"/files/book?dry=1", data, 200, fmt.Sprintf(`"left":%d`, left), `"days":2`)
+	e.want("PUT", path+"/files/book", data, 413, "exhaust your daily quota", "queue=1")
+	if e.f.count("") != calls || e.job().ID != "" {
+		t.Fatal("unconfirmed upload reached Lichess or the queue")
+	}
+	e.want("PUT", path+"/files/book?queue=1", data, 202)
+	e.work()
+	sent := e.job().Sent
+	if sent <= left-blockGames || sent > left {
+		t.Fatalf("sent %d games with %d available", sent, left)
+	}
+	e.want("PUT", path+"/files/extra", noise(10000), 429, "your account")
+}
+
 func TestBigFile(t *testing.T) {
 	bucket := &fakeS3{objects: map[string][]byte{}}
 	web := httptest.NewServer(bucket)
@@ -75,6 +98,7 @@ func TestBigFile(t *testing.T) {
 	e := linked(t, func(c *Config) { c.S3 = S3Config{Endpoint: web.URL, Bucket: "bucket", KeyID: "id", Secret: "secret"} })
 	path, key := e.create("A")
 	data := noise(100 << 10)
+	e.want("PUT", "/v1/settings", map[string]int{"bigGames": 400}, 204)
 	want := strings.TrimSpace(string(data))
 	e.want("PUT", path+"/files/movie", []byte("old one"), 201)
 	dry := e.want("PUT", path+"/files/movie?dry=1", data, 200, `"direct":false`)
@@ -364,7 +388,7 @@ func TestLimits(t *testing.T) {
 		e.rows(path, `SELECT count(*) FROM t`, fmt.Sprintf(`[[%d]]`, n))
 	})
 	t.Run("daily games", func(t *testing.T) {
-		e := linked(t)
+		e := linked(t, func(c *Config) { c.Limits.UserGames = 500 })
 		path, _ := e.create("A")
 		e.want("PUT", path+"/files/1", noise(14000), 201)
 		e.want("PUT", path+"/files/2", noise(14000), 201)
@@ -443,7 +467,8 @@ func TestLimits(t *testing.T) {
 	t.Run("big file share", func(t *testing.T) {
 		e, _, _ := queued(t)
 		e.want("PUT", "/v1/settings", map[string]int{"bigGames": 5}, 400)
-		e.want("PUT", "/v1/settings", map[string]int{"bigGames": 401}, 400)
+		e.want("PUT", "/v1/settings", map[string]int{"bigGames": 1001}, 400)
+		e.want("PUT", "/v1/settings", map[string]int{"bigGames": 1000}, 204)
 		e.want("PUT", "/v1/settings", map[string]int{"bigGames": 70}, 204)
 		e.work()
 		if sent := e.job().Sent; sent == 0 || sent > 70 {

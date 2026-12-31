@@ -63,9 +63,9 @@ export function history(days, tall) {
 export const fairUse = () => ask({
   title: 'Please be kind to Lichess',
   body: [
-    h('p', {}, 'This is a small experiment. Lichess is a free service that runs on donations, and it does not know or endorse this project. So the limits here are low on purpose:'),
+    h('p', {}, 'Lichess runs on donations. Each write creates games on its servers. Please keep experiments small.'),
     h('ul', {}, h('li', {}, `${size(app.me.limits.file)} for one file, ${size(app.me.limits.bytes)} for a whole account`),
-      h('li', {}, `${app.me.limits.games} games a day. Bigger files are sent over several days`)),
+      h('li', {}, `${app.me.limits.games.toLocaleString()} games per 24 hours, shared by files and database writes`)),
     h('p', {}, 'Working around the limits, or using several accounts, is not tolerated and gets an account suspended.'),
   ],
   ok: 'Accept and continue', cancel: 'Not now',

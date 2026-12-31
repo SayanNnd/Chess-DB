@@ -266,11 +266,15 @@ async function upload(s, folder, files) {
   const { limits } = app.me;
   const large = files.filter(f => f.size > limits.file);
   if (large.length) throw new Error(`${large.map(f => f.name).join(', ')}: larger than ${size(limits.file)}. This small project does not take big files, to go easy on Lichess.`);
-  toast('Working out how many games this takes.');
+  const dismiss = toast('Working out how many games this takes.');
   const plans = [];
-  for (const file of files) {
-    const path = filePath(s.id, folder + file.name);
-    plans.push({ file, path, ...await json('PUT', path + '?dry=1', file) });
+  try {
+    for (const file of files) {
+      const path = filePath(s.id, folder + file.name);
+      plans.push({ file, path, ...await json('PUT', path + '?dry=1', file) });
+    }
+  } finally {
+    dismiss();
   }
   const big = plans.filter(p => !p.direct);
   const rows = plans.map(p => {
@@ -283,8 +287,9 @@ async function upload(s, folder, files) {
     body: [
       h('div', { class: 'scroll boxed' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'File'), h('th', { class: 'r' }, 'Size'), h('th', { class: 'r' }, 'Packed'), h('th', { class: 'r' }, 'Games'))), h('tbody', {}, rows))),
       h('p', {}, `This takes ${plural(plans.reduce((n, p) => n + p.games, 0), 'game')}. ${plural(plans[0].left, 'game')} are left for the next 24 hours.`),
-      big.length > 0 && callout([h('strong', {}, `${big.length === 1 ? big[0].file.name : plural(big.length, 'file')} takes about ${plural(Math.max(...big.map(p => p.days)), 'day')}.`),
-        ' You upload it once, and the server sends a part every day, also while the storage is locked. Until it is done, it cannot be recovered from Lichess alone.'], 'warn'),
+      big.length > 0 && callout([h('strong', {}, 'Large uploads put extra load on Lichess. '),
+        `The queue can use ${limits.bigGames === limits.games ? 'all' : 'up to'} ${limits.bigGames.toLocaleString()} games per 24 hours. If you run out, other writes must wait. You can lower this budget in Settings.`], 'warn'),
+      big.length > 0 && h('p', {}, `Estimated time: ${plural(Math.max(...big.map(p => p.days)), 'day')}. Sending continues while locked. Keep the original until the upload finishes.`),
       big.length > 1 && callout('Only one big file can be on its way at a time, so the others will be refused.', 'bad'),
     ],
     act: async () => {

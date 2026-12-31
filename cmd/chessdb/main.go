@@ -204,8 +204,6 @@ func config(data string, hosted bool) (server.Config, error) {
 		}
 		c.Limits.AccountBytes = n
 	}
-	// A big file leaves a fifth of the day's games for everything else.
-	c.Limits.BigGames = c.Limits.UserGames * 4 / 5
 	if hosted {
 		c.PublicURL, c.Secret = os.Getenv("CHESSDB_PUBLIC_URL"), os.Getenv("CHESSDB_SECRET")
 		c.Allow = strings.FieldsFunc(os.Getenv("CHESSDB_ALLOW"), func(r rune) bool { return r == ',' || r == ' ' })
