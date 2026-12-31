@@ -25,8 +25,8 @@ One Go binary with two modes:
 | 8 | Big files: staged, then sent over several days | done |
 | 9 | Time travel for the database | done |
 | 10a | Server: the API works without opening a storage, account and settings, old values removed | done |
-| 10b | New interface: first page, console, account, settings | in progress |
-| 10c | API documentation at `/docs`, with tested examples | not started |
+| 10b | New interface: first page, console, account, settings | done |
+| 10c | API documentation at `/docs`, with tested examples | in progress |
 | - | Gate before hosting: whole-repo review, simplification, speed | done |
 | 11 | NoSQL documents | later |
 

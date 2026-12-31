@@ -1,20 +1,27 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
 <title>Chess-DB</title>
-<meta name="description" content="SQL databases and files, stored as chess games in private Lichess studies.">
+<meta name="description" content="A SQL database and file storage, kept as chess games in private Lichess studies.">
 <link rel="icon" href="/icon.svg">
+<link rel="preload" href="/fonts/figtree-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/figtree-600.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
 <link rel="modulepreload" href="/dom.js">
+<link rel="modulepreload" href="/core.js">
 <link rel="modulepreload" href="/board.js">
+<link rel="modulepreload" href="/code.js">
+<link rel="modulepreload" href="/account.js">
+<link rel="modulepreload" href="/storage.js">
+<link rel="modulepreload" href="/landing.js">
 <script type="module" src="/app.js"></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
-<nav id="side" aria-label="Main"></nav>
-<main id="main" tabindex="-1"><noscript>Chess-DB needs JavaScript.</noscript></main>
-<p id="status" role="status"></p>
+<div id="app"><noscript><main class="notice"><h1>Chess-DB</h1><p>This page needs JavaScript. The <a href="/docs">API documentation</a> does not.</p></main></noscript></div>
+<div id="toasts" popover="manual"></div>
 </body>
 </html>

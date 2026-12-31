@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -397,5 +399,21 @@ func TestReadsAndSignInsAreLimited(t *testing.T) {
 	}
 	if n := len(e.store.turns); n != 0 {
 		t.Errorf("%d locks are left over", n)
+	}
+}
+
+// A browser shows nothing at all for a broken icon file, and no error.
+func TestIconsAreWellFormed(t *testing.T) {
+	for _, name := range []string{"web/icon.svg", "web/icons.svg", "web/pieces.svg", "web/chevron.svg"} {
+		data, err := webFiles.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for d := xml.NewDecoder(bytes.NewReader(data)); err == nil; {
+			_, err = d.Token()
+		}
+		if err != io.EOF {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
