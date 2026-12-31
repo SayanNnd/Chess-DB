@@ -1,7 +1,7 @@
 """A small client for the Chess-DB API, using only the standard library.
 
-A client reaches one storage, the one its API key belongs to, while that
-storage is open.
+A client reaches one storage, the one its API key belongs to. The key gives full
+access to it, so keep it secret.
 """
 
 import base64
@@ -14,13 +14,13 @@ import urllib.request
 class ChessDBError(Exception):
     """Any answer other than success.
 
-    Status 423 means that the storage is locked, 429 or 503 that there is no
-    room now; `retry_at` is then a time in ISO 8601.
+    /docs lists the codes. If waiting helps, `retry_at` is a time in ISO 8601.
     """
 
-    def __init__(self, status, message, retry_at=None):
+    def __init__(self, status, code, message, retry_at=None):
         super().__init__(f"chessdb: {status}: {message}")
         self.status = status
+        self.code = code
         self.retry_at = retry_at
 
 
@@ -98,4 +98,4 @@ class Client:
                 message = detail["error"]
             except (ValueError, KeyError, TypeError):
                 detail, message = {}, err.reason
-            raise ChessDBError(err.code, message, detail.get("retryAt")) from None
+            raise ChessDBError(err.code, detail.get("code"), message, detail.get("retryAt")) from None

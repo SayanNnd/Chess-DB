@@ -1,15 +1,17 @@
 // A small client for the Chess-DB API, for Node. A client reaches one storage,
-// the one its API key belongs to, while that storage is open.
+// the one its API key belongs to. The key gives full access to it, so keep it
+// secret and out of web pages.
 
 /**
- * Any answer other than success. Status 423 means that the storage is locked,
- * 429 or 503 that there is no room now; `retryAt` is then a Date.
+ * Any answer other than success. /docs lists the codes. If waiting helps,
+ * `retryAt` is a Date.
  */
 export class ChessDBError extends Error {
-  constructor(status, message, retryAt) {
+  constructor(status, code, message, retryAt) {
     super(`chessdb: ${status}: ${message}`);
     this.name = 'ChessDBError';
     this.status = status;
+    this.code = code;
     this.retryAt = retryAt && new Date(retryAt);
   }
 }
@@ -78,6 +80,6 @@ export class Client {
     });
     if (res.ok) return res;
     const detail = await res.json().catch(() => null);
-    throw new ChessDBError(res.status, detail?.error ?? res.statusText, detail?.retryAt);
+    throw new ChessDBError(res.status, detail?.code, detail?.error ?? res.statusText, detail?.retryAt);
   }
 }

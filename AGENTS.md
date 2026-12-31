@@ -10,7 +10,6 @@ go run ./cmd/chessdb serve    run on http://127.0.0.1:8347, data in ./data
 go vet ./... && go test ./... check
 go test -race ./internal/...    needs a C compiler
 go test ./internal/server -bench . -run xx
-UPDATE_SAMPLE=1 go test ./internal/server -run SampleGame    after a change of the format or the game view
 MEASURE=1 go test ./internal/server -run Measure -v          the numbers in the README
 ```
 
@@ -20,12 +19,14 @@ For a trial run, use another folder and port: `serve -data SOME_TEMP_DIR -addr 1
 
 - `codec`: bytes to chess games and back, with its own move generator
 - `internal/memdb`: runs SQL on a SQLite database that is only bytes in memory
-- `internal/server`: Lichess client, storages, HTTP API, and the web page in `web`
+- `internal/server`: Lichess client, storages, HTTP API, and the pages in `web`
 - `cmd/chessdb`: command line
 - `sdk`, `examples`: clients
 - `deploy`, `docs/hosting.md`: for a hosted server
 
-In `internal/server`: `log.go` commits, blocks and replay; `sql.go`, `files.go`, `queue.go` (big files), `storage.go`, `account.go` (sign-in, sessions), `store.go` (index, limits, operator), `views.go` (dashboard numbers), `server.go` (routes), `staging.go` (folder or S3), `upgrade.go`.
+In `internal/server`: `log.go` commits, blocks and replay; `sql.go`, `files.go`, `queue.go` (big files), `storage.go`, `apikey.go` (programs, storages loaded for them), `account.go` (sign-in, sessions), `store.go` (index, limits, operator), `views.go` (dashboard numbers), `server.go` (routes), `staging.go` (folder or S3), `upgrade.go`.
+
+In `web`: `dom.js` shared parts, `core.js` state and dialogs, `app.js` frame and routes, `landing.js`, `account.js` and `storage.js` pages, `board.js`, `code.js` (colours, SQL editor), `docs.html` and `docs.js`. After a change of a route, error code or limit, update `docs.html`: `docs_test.go` compares them and runs its examples. The first `data-setup` example comes before all others of its language.
 
 ## Rules
 
@@ -33,7 +34,7 @@ In `internal/server`: `log.go` commits, blocks and replay; `sql.go`, `files.go`,
 - One request to Lichess at a time. Respect its limits; never use several accounts to get around them.
 - No keys, tokens or personal data in logs, commits, test data or documentation.
 - Never read, change or delete the user's `data` folder. Work on a temporary one.
-- Storage keys stay in memory. Do not write them anywhere.
+- Storage keys stay in memory. The only copy on disk is sealed with the API key (`apikey.go`). Do not write them anywhere else.
 - Changes to the storage format must keep reading what earlier versions wrote.
 - No new dependencies without a strong reason. The web page has no build step.
 - Do not add AI tools as commit authors or co-authors.

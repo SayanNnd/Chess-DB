@@ -4,7 +4,7 @@ SQL databases and file storage, kept as legal chess games on Lichess.
 
 You make a storage, and get a SQL database, a place for files, and an API key for your programs. Chess-DB compresses and encrypts everything, turns the bytes into chess moves, and saves the games in private studies on your own Lichess account. Replaying the moves gives back the exact bytes.
 
-![A game in the dashboard, with the bits that each move carries](docs/images/games.png)
+![The first page turns what you type into a chess game](docs/images/landing.png)
 
 It is a toy experiment, not a serious database. Keep your original files, and please keep it small: Lichess is free and runs on donations.
 
@@ -30,24 +30,28 @@ Then:
 2. Press **New storage** and save the key it shows. **It is shown once, and nobody can recover it.**
 3. Use the SQL editor, upload files, or look at the games.
 
-Closing the window stops the server. After a restart every storage is locked, and its key opens it again.
+Closing the window stops the server. After a restart the dashboard asks for the storage key again. Programs with an API key just go on.
 
-This mode is for you alone: it accepts connections only from your own computer and has no sign-in, so any program you run can reach storages that are open.
+This mode is for you alone: it accepts connections only from your own computer and has no sign-in, so any program you run can reach storages that are open in the dashboard.
 
 ## What it does
+
+![The overview, with games sent, space, storages and activity](docs/images/overview.png)
 
 - **SQL**: any SQLite statement, with parameters, tables and schema in the dashboard, and export as a normal SQLite file. One request is one transaction.
 - **Files** up to 1 MiB, in folders.
 - **Games**: step through every game and see which bits each move carries.
 - **History**: look at the database as it was after any change, and restore it. Nothing is erased.
 - **Recovery**: the Lichess account and the storage key are enough to get everything back on another computer.
-- **Usage**: games sent today, space, and what your programs use.
+- **Account and settings**: games sent today, space and sessions; theme, board, editor, automatic locking and a lower daily budget for big files.
 
-![The SQL editor after a write that took 4 games](docs/images/sql.png)
+![The SQL editor with a query and its result](docs/images/sql.png)
 
 ## Use it from a program
 
-Make an API key on the storage's API page. It reaches that storage only, while it is open. The [clients](sdk) for Go, JavaScript and Python are one file each.
+![The API documentation, with examples in four languages](docs/images/docs.png)
+
+Create an API key on the storage's Connect page. **The API works at any time**: nobody has to open the storage first, also after a restart.
 
 ```js
 import { Client } from './sdk/js/chessdb.mjs';
@@ -57,28 +61,20 @@ await db.sql('INSERT INTO notes (text) VALUES (?)', ['Hello']);
 await db.put('notes/hello.txt', 'Hello', 'text/plain');
 ```
 
-```python
-from chessdb import Client  # sdk/python/chessdb.py
-
-db = Client("http://127.0.0.1:8347", api_key)
-rows = db.sql("SELECT * FROM notes WHERE id = ?", [1])["results"][0]["rows"]
-```
-
 ```bash
 curl http://127.0.0.1:8347/api/v1/sql -H "Authorization: Bearer $CHESSDB_API_KEY" \
   -d '{"sql": "SELECT * FROM notes WHERE id = ?", "params": [1]}'
 ```
 
-| Request | What it does |
-| --- | --- |
-| `POST /api/v1/sql` | Runs `{"sql", "params"}`, or several `{"statements": [{"sql", "params"}]}` as one change. `"at": 3` reads the database as it was after commit 3. Returns `{"results": [{"columns", "rows", "changes"}], "commit", "games"}`. |
-| `GET /api/v1/tables` | Tables, views and indexes |
-| `GET /api/v1/export` | The database as a SQLite file |
-| `GET /api/v1/files?prefix=` | Lists files |
-| `PUT /api/v1/files/{name}` | Stores the body. `?dry=1` only tells the games and days it would take, `?queue=1` accepts a big file. |
-| `GET`, `DELETE /api/v1/files/{name}` | Reads or deletes a file |
+The full documentation is at `/docs` on every running server, such as <http://127.0.0.1:8347/docs>, and needs no sign-in. It has every endpoint, error code and limit, with examples in curl, JavaScript, Python and Go. The [clients](sdk) for JavaScript, Python and Go are one file each.
 
-Bytes in SQL are `{"base64": "..."}`. Errors are `{"error": "message"}`, with `retryAt` when waiting helps: `401` wrong API key, `413` too big, `423` the storage is locked, `429` a limit is reached, `502` a problem with Lichess, `503` Lichess asked for a pause. A write that fails changes nothing.
+**An API key gives full access to the data of its storage.** Keep it as safe as the storage key, and out of browser code, URLs and repositories.
+
+| Request | Time |
+| --- | --- |
+| `SELECT`, storage in memory | 0.6 ms on the server, measured |
+| First request after a quiet time or a restart | about 1 to 3 seconds, estimated: it reads the storage from Lichess with 6 requests. Everything else took 47 ms. |
+| A write | as long as Lichess takes to accept the games and give them back |
 
 Examples to run: `go run ./examples/go` and `node examples/js/main.mjs`, with `CHESSDB_API_KEY` set.
 
@@ -86,7 +82,7 @@ Examples to run: `go run ./examples/go` and `node examples/js/main.mjs`, with `C
 
 Before every move, all legal moves are sorted by name. If there are 20, the next 4 bits of the data pick one of the first 16. So `0011` as the first move is number 3, `b1c3`. Reading the game back gives the position of each move in the list, and so the bits. One game carries about 97 bytes.
 
-![The welcome page plays a game that says "Hello from Chess-DB"](docs/images/welcome.png)
+![A game of a storage, with the bits that the current move carries](docs/images/games.png)
 
 A change to a storage becomes a commit: the changed database pages or the file's details, compressed, encrypted with AES-256-GCM, and cut into blocks of at most 63 games. Every commit names the one before. A write counts as done only after its games were read back from Lichess and compared.
 
@@ -122,8 +118,8 @@ Using several accounts to get around the limits is not tolerated. Lichess has no
 ## What the encryption protects
 
 - **Lichess**, and anyone who sees your studies, can tell that Chess-DB made them, how many games there are and when they came. They cannot read names or contents, or change something unnoticed.
-- **The index on disk** holds the names and sizes of storages, but no storage key, file name or SQL text. API keys are kept as hashes. The Lichess token is protected by your Windows account; on other systems in local mode, only by file permissions.
-- **Not protected**: an open storage on a computer that someone else controls. If you use a server that another person runs, that person could read your storages while they are open.
+- **The index on disk** holds the names and sizes of storages, but no file name or SQL text. API keys are kept as hashes. For each API key there is also a copy of the storage key that only that API key can decrypt. The Lichess token is protected by your Windows account; on other systems in local mode, only by file permissions.
+- **Not protected**: a storage in use on a computer that someone else controls. The person who runs a server could read your storages from its memory while they are open or a program uses them.
 
 ## Command line
 
@@ -138,7 +134,12 @@ Use a storage on one server at a time.
 
 ## Coming from an earlier version
 
-Stop the old server, build again and start it with the same folder. The index is upgraded, and the old one is kept next to it as `index-before-upgrade-*.db`. Connect Lichess again if asked. Values you stored on Lichess are under **Old values**, to read and download. Values that were stored as local PGN files are no longer shown; the files stay in `data/games`, and `chessdb decode` reads them.
+Stop the old server, build again and start it with the same folder. The index is upgraded, and the old one is kept next to it as `index-before-upgrade-*.db`. Connect Lichess again if asked. Replace API keys from before, or use each once while its storage is open.
+
+Values of the first versions are no longer shown. Nothing of them was deleted. To remove them yourself, stop the server first, then:
+
+- Delete `data/games` and `data/index-before-upgrade-*.db`. `chessdb decode` still reads the PGN files before that.
+- On lichess.org, open your studies and delete the ones named `Chess-DB data`. Keep `Chess-DB log` and `Chess-DB files`: your storages live there.
 
 ## Hosting
 

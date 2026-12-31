@@ -238,6 +238,52 @@ export function setPref(name, value) {
 export const themeItems = () => [['monitor', 'System', 'system'], ['sun', 'Light', 'light'], ['moon', 'Dark', 'dark']]
   .map(([name, text, key]) => [name, text, () => setPref('theme', key), prefs.theme === key && icon('check')]);
 
+const themeIcon = () => icon(document.documentElement.dataset.theme === 'light' ? 'sun' : 'moon');
+export const themeButton = () => {
+  const node = button('', { cls: 'ghost', label: 'Theme', 'aria-haspopup': 'menu', onclick: () => menu(node, themeItems()) });
+  node.replaceChildren(themeIcon());
+  return node;
+};
+addEventListener('prefs', () => document.querySelector('[aria-label="Theme"]')?.replaceChildren(themeIcon()));
+
+// search is a dialog over [icon, text, action, note, more words to find it by].
+export function search(label, items) {
+  if (document.querySelector('dialog')) return;
+  let found = items, at = 0;
+  const list = h('div', { role: 'listbox', id: 'found', 'aria-label': 'Results' });
+  const run = item => { dialog.close(); Promise.resolve(item[2]()).catch(oops); };
+  const mark = to => {
+    at = (to + found.length) % found.length || 0;
+    [...list.children].forEach((node, i) => node.setAttribute('aria-selected', i === at));
+    list.children[at]?.scrollIntoView({ block: 'nearest' });
+    input.setAttribute('aria-activedescendant', found.length ? `found-${at}` : '');
+  };
+  const draw = () => {
+    const words = input.value.toLowerCase().split(/\s+/);
+    const inside = text => words.every(w => text.toLowerCase().includes(w));
+    const byName = items.filter(item => inside(`${item[1]} ${item[3] ?? ''}`));
+    found = [...byName, ...items.filter(item => item[4] && !byName.includes(item) && inside(item[4]))];
+    list.replaceChildren(...found.length ? found.map((item, i) => h('div', { class: 'item', role: 'option', id: `found-${i}`, onclick: () => run(item), onpointermove: () => at !== i && mark(i) },
+      icon(item[0]), h('span', { class: 'grow' }, item[1]), item[3] && h('small', {}, item[3]))) : [h('p', { class: 'muted' }, 'Nothing found.')]);
+    if (found.length) mark(0);
+  };
+  const input = h('input', { role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'found', 'aria-label': label, placeholder: label, autocomplete: 'off', spellcheck: 'false', autofocus: true, oninput: draw, onkeydown: event => {
+    if (event.key === 'ArrowDown') mark(at + 1); else if (event.key === 'ArrowUp') mark(at - 1); else if (event.key === 'Enter' && found.length) run(found[at]); else return;
+    event.preventDefault();
+  } });
+  const dialog = h('dialog', { class: 'palette', 'aria-label': 'Search', onclose: () => dialog.remove(), onclick: event => { if (event.target === dialog) dialog.close(); } }, h('div', { class: 'query' }, icon('search'), input, h('kbd', {}, 'Esc')), list);
+  draw();
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+export const finder = (label, onclick) => h('button', { type: 'button', class: 'finder', 'aria-label': label, onclick }, icon('search'), h('span', {}, 'Search'), h('kbd', {}, 'Ctrl K'));
+export const onSearchKey = open => addEventListener('keydown', event => {
+  if (event.key.toLowerCase() !== 'k' || !(event.ctrlKey || event.metaKey)) return;
+  event.preventDefault();
+  open();
+});
+
 // ---- Server ----
 
 // Integers past 2^53 would lose digits, so they stay as text.

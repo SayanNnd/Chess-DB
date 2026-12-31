@@ -1,5 +1,5 @@
 // The frame around the pages: sidebar, top bar, search and routes.
-import { button, callout, h, icon, json, linkButton, menu, oops, setPref, themeItems, when } from './dom.js';
+import { button, callout, finder, h, icon, json, linkButton, menu, onSearchKey, oops, search, setPref, themeButton, themeItems, when } from './dom.js';
 import { accountPage, overview, settingsPage } from './account.js';
 import { app, createStorage, fairUse, go, meter, onchange, openStorage, page, refresh, storage } from './core.js';
 import { footer, landing } from './landing.js';
@@ -21,10 +21,6 @@ const parse = () => {
 // ---- Parts of the frame ----
 
 const brand = () => h('a', { class: 'brand', href: '/#/' }, h('img', { src: '/icon.svg', alt: '', width: 24, height: 24 }), 'Chess-DB');
-const themeButton = () => {
-  const node = button('', { icon: document.documentElement.dataset.theme === 'light' ? 'sun' : 'moon', cls: 'ghost', label: 'Theme', 'aria-haspopup': 'menu', onclick: () => menu(node, themeItems()) });
-  return node;
-};
 const signOut = async () => { await json('POST', 'logout').catch(() => {}); location.hash = '#/'; await refresh(); await route(); };
 
 function sidebar() {
@@ -69,7 +65,7 @@ function frame() {
   }
   root.replaceChildren(side, h('div', { class: 'work' }, h('header', { class: 'topbar' },
     h('button', { type: 'button', class: 'btn ghost icon-only burger', popovertarget: 'side', 'aria-label': 'Menu' }, icon('menu')), path,
-    h('button', { type: 'button', class: 'finder', 'aria-label': 'Search pages and actions', onclick: palette }, icon('search'), h('span', {}, 'Search'), h('kbd', {}, 'Ctrl K')),
+    finder('Search pages and actions', palette),
     linkButton('Docs', '/docs', { icon: 'book-open', cls: 'ghost wide-only' }), themeButton(), userButton), main));
 }
 
@@ -88,46 +84,22 @@ function drawFrame() {
 
 const banners = () => [
   app.me.paused && callout('All traffic to Lichess is paused by the person who runs this server. What is open can still be read. Nothing is lost.', 'warn'),
-  app.me.suspended && callout('This account is suspended. You can read and export your data, but not write.', 'bad'),
+  app.me.suspended && callout('This account is suspended by the person who runs this server. You can read and export everything, but not write. Ask them if you think that is a mistake.', 'bad'),
   app.me.waitingUntil && callout(`Lichess asked for a pause. Waiting until ${when(app.me.waitingUntil)}.`, 'warn'),
 ];
 
 // ---- Search ----
 
 function palette() {
-  if (document.querySelector('dialog')) return;
   const s = app.current;
-  const all = [
-    ['layout-dashboard', 'Overview', '#/'], ...app.me.storages.map(o => ['database', o.name, page(o.id), 'Storage']),
-    ...(s ? TABS.slice(1).map(([key, name, iconName]) => [iconName, name, page(s.id, key), s.name]) : []),
-    ['circle-user-round', 'Account', '#/account'], ['settings', 'Settings', '#/settings'], ['book-open', 'API documentation', '/docs'],
+  const goes = to => () => { if (to[0] === '#') go(to); else location.assign(to); };
+  search('Search pages and actions', [
+    ['layout-dashboard', 'Overview', goes('#/')], ...app.me.storages.map(o => ['database', o.name, goes(page(o.id)), 'Storage']),
+    ...(s ? TABS.slice(1).map(([key, name, iconName]) => [iconName, name, goes(page(s.id, key)), s.name]) : []),
+    ['circle-user-round', 'Account', goes('#/account')], ['settings', 'Settings', goes('#/settings')], ['book-open', 'API documentation', goes('/docs')],
     ['plus', 'New storage', createStorage, 'Action'], ['key-round', 'Open a storage with its key', openStorage, 'Action'],
     ...['Light', 'Dark', 'System'].map((name, i) => [['sun', 'moon', 'monitor'][i], `${name} theme`, () => setPref('theme', name.toLowerCase()), 'Action']),
-  ];
-  let found = all, at = 0;
-  const list = h('div', { role: 'listbox', id: 'found', 'aria-label': 'Results' });
-  const run = item => { dialog.close(); if (typeof item[2] === 'string') { if (item[2][0] === '#') go(item[2]); else location.assign(item[2]); } else Promise.resolve(item[2]()).catch(oops); };
-  const mark = to => {
-    at = (to + found.length) % found.length || 0;
-    [...list.children].forEach((node, i) => node.setAttribute('aria-selected', i === at));
-    list.children[at]?.scrollIntoView({ block: 'nearest' });
-    input.setAttribute('aria-activedescendant', found.length ? `found-${at}` : '');
-  };
-  const draw = () => {
-    const words = input.value.toLowerCase().split(/\s+/);
-    found = all.filter(item => words.every(w => `${item[1]} ${item[3] ?? ''}`.toLowerCase().includes(w)));
-    list.replaceChildren(...found.length ? found.map((item, i) => h('div', { class: 'item', role: 'option', id: `found-${i}`, onclick: () => run(item), onpointermove: () => at !== i && mark(i) },
-      icon(item[0]), h('span', { class: 'grow' }, item[1]), item[3] && h('small', {}, item[3]))) : [h('p', { class: 'muted' }, 'Nothing found.')]);
-    if (found.length) mark(0);
-  };
-  const input = h('input', { role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'found', 'aria-label': 'Search pages and actions', placeholder: 'Search pages and actions', autocomplete: 'off', spellcheck: 'false', autofocus: true, oninput: draw, onkeydown: event => {
-    if (event.key === 'ArrowDown') mark(at + 1); else if (event.key === 'ArrowUp') mark(at - 1); else if (event.key === 'Enter' && found.length) run(found[at]); else return;
-    event.preventDefault();
-  } });
-  const dialog = h('dialog', { class: 'palette', 'aria-label': 'Search', onclose: () => dialog.remove(), onclick: event => { if (event.target === dialog) dialog.close(); } }, h('div', { class: 'query' }, icon('search'), input, h('kbd', {}, 'Esc')), list);
-  draw();
-  document.body.append(dialog);
-  dialog.showModal();
+  ]);
 }
 
 // ---- Routes ----
@@ -179,15 +151,7 @@ addEventListener('hashchange', async () => {
   main.focus({ preventScroll: true });
   scrollTo(0, 0);
 });
-addEventListener('keydown', event => {
-  if (event.key.toLowerCase() !== 'k' || !(event.ctrlKey || event.metaKey) || !app.me.connected) return;
-  event.preventDefault();
-  palette();
-});
-addEventListener('prefs', () => { // the icon of the theme button
-  const node = root.querySelector('[aria-label="Theme"]');
-  node?.replaceChildren(icon(document.documentElement.dataset.theme === 'light' ? 'sun' : 'moon'));
-});
+onSearchKey(() => { if (app.me.connected) palette(); });
 onchange(drawFrame);
 
 // Keeps counts and big files current, without disturbing what is typed.

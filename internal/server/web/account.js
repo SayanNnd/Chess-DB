@@ -22,7 +22,7 @@ export function overview() {
       stat('Games in the last 24 hours', usage.games.toLocaleString(), limits.games.toLocaleString(), [meter(usage.games, limits.games, 'Games used'), nextFree(usage)]),
       stat('Space', size(usage.bytes), size(limits.bytes), meter(usage.bytes, limits.bytes, 'Space used')),
       stat('Storages', storages.length, limits.storages, meter(storages.length, limits.storages, 'Storages used')),
-      stat('API requests today', requests.toLocaleString(), null, h('small', {}, `Up to ${limits.requests} a minute for each storage`))),
+      stat('API requests today', requests.toLocaleString(), null, h('small', {}, `Up to ${limits.requests} a minute for each account`))),
     storages.length === 0
       ? h('section', { class: 'panel' }, empty('database', 'Create your first storage', 'A storage is a SQL database and a place for files, encrypted with its own key and kept as chess games in your Lichess account.',
         button('New storage', { icon: 'plus', cls: 'primary', onclick: createStorage }), button('I have a key already', { onclick: openStorage })))
@@ -56,7 +56,6 @@ export async function accountPage(signal) {
   const sessions = info.sessions ?? [];
   return [
     heading('Account', { text: 'Your Lichess connection, what you use, and what this server keeps.' }),
-    me.suspended && callout('This account is suspended by the person who runs this server. You can read and export everything, but not write. Ask them if you think that is a mistake.', 'bad'),
     panel('Lichess', { aside: badge('Connected', 'good', 'check') },
       facts([['Username', outside(info.user, info.profile)],
         ['Permissions', `May ${info.permissions.map(p => names[p] ?? p).join(' and ')}. It cannot play, chat or see your password.`],

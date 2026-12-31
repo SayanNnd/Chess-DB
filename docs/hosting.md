@@ -117,7 +117,7 @@ $C unsuspend NAME
 sudo journalctl -u chessdb   # the log holds no keys or tokens
 ```
 
-To invite or remove someone, change `CHESSDB_ALLOW` and restart. A restart locks all storages, and people open them again with their keys. Big files go on without that.
+To invite or remove someone, change `CHESSDB_ALLOW` and restart. A restart locks all storages in the dashboard, and people open them again with their keys. Programs with an API key and big files go on without that.
 
 To update, build again, copy the file over `/usr/local/bin/chessdb`, and restart.
 
@@ -129,7 +129,7 @@ Watch `https://YOUR-NAME.duckdns.org/healthz` with any uptime service you like.
 sudo chessdb backup -data /var/lib/private/chessdb /root/chessdb-$(date +%F)
 ```
 
-This works while the server runs. The copy leaves out the Lichess tokens and sessions, so everyone signs in again after a restore. To restore, stop the server, put the copy in place of `/var/lib/private/chessdb`, and start it. Keep a copy on another computer.
+This works while the server runs. The copy leaves out the Lichess tokens and sessions, so everyone signs in again after a restore. To restore, stop the server, put the copy in place of `/var/lib/private/chessdb`, and start it. Keep a copy on another computer, and keep it private: it holds the storage keys, each sealed with its API key.
 
 Without a backup nobody loses finished data: each user signs in on the new server and enters their storage key. Files still waiting are lost, and so are the counts of today's games.
 
@@ -161,7 +161,7 @@ Reviewed on 31 December 2026, with tests in `internal/server/hosted_test.go`:
 - One user reaches nothing of another, by any route or ID.
 - Sessions are random, stored as hashes, end after 14 days, and live in a `Secure`, `HttpOnly`, `SameSite=Strict` cookie. Changes must come from the app's own address.
 - Sign-in uses PKCE and is tied to the browser that started it.
-- Lichess tokens are encrypted in the index. Storage keys are only in memory, and API keys only as hashes.
+- Lichess tokens are encrypted in the index. API keys are kept only as hashes. A storage key is in memory while it is used, and on disk only as a copy that needs the API key to open.
 - Uploaded files are always downloads, in a sandbox, so they cannot run as part of the site.
 - SQL runs in memory without access to files, other databases or extensions, with limits on time, memory and results.
 
@@ -169,7 +169,7 @@ Found in that review and fixed: strangers could make the server send any number 
 
 What stays true:
 
-- **You, the operator, could read a storage while it is open**, because its key is in the server's memory. Tell your users.
+- **You, the operator, could read a storage while it is open or a program uses it**, because its key is in the server's memory. Tell your users.
 - Whoever has the machine and the server secret has the Lichess tokens, which can read and write studies, nothing else.
 - Anyone can fill the 10 sign-ins a minute and so keep others from signing in. People who are signed in notice nothing.
 - This is a careful review by its authors, not an outside audit.

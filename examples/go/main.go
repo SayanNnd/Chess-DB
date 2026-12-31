@@ -1,5 +1,5 @@
 // An example: a note in the database and one as a file. Create an API key on
-// the API page of an open storage, and set CHESSDB_API_KEY to it.
+// the Connect page of a storage, and set CHESSDB_API_KEY to it.
 package main
 
 import (

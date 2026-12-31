@@ -1,5 +1,6 @@
 // Package chessdb is a small client for the Chess-DB API. A client reaches one
-// storage, the one its API key belongs to, while that storage is open.
+// storage, the one its API key belongs to. The key gives full
+// access to it, so keep it secret.
 package chessdb
 
 import (
@@ -15,11 +16,12 @@ import (
 	"time"
 )
 
-// Error is any answer other than success. Status 423 means that the storage is
-// locked, and 429 or 503 that there is no room now; RetryAt says when to try again.
+// Error is any answer other than success. /docs lists the codes. If
+// waiting helps, RetryAt says until when.
 type Error struct {
 	Status  int
 	Message string    `json:"error"`
+	Code    string    `json:"code"`
 	RetryAt time.Time `json:"retryAt"`
 }
 

@@ -1,1 +1,998 @@
 <!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>API documentation | Chess-DB</title>
+<meta name="description" content="How to run SQL and store files in a Chess-DB storage over HTTP, with examples for curl, JavaScript, Python and Go.">
+<link rel="icon" href="/icon.svg">
+<link rel="preload" href="/fonts/figtree-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
+<script type="module" src="/docs.js"></script>
+</head>
+<body class="docs">
+<!-- docs_test.go runs the examples in order and checks the routes, codes and limits named here. -->
+<a class="skip" href="#content">Skip to content</a>
+<header class="masthead"><div>
+<a class="brand" href="/"><img src="/icon.svg" alt="" width="22" height="22"> Chess-DB <span class="muted">API docs</span></a>
+<nav id="tools" aria-label="Site"><a class="btn ghost" href="/">Dashboard</a></nav>
+</div></header>
+<div class="docs-body">
+<nav id="contents" aria-label="Contents">
+<h2>Get started</h2>
+<ul>
+<li><a href="#quick-start">Quick start</a></li>
+<li><a href="#authentication">Authentication</a></li>
+<li><a href="#speed">Speed and first requests</a></li>
+</ul>
+<h2>Database</h2>
+<ul>
+<li><a href="#sql">Run SQL <span class="verb post">POST</span></a></li>
+<li><a href="#values">Values and types</a></li>
+<li><a href="#batch">Batches</a></li>
+<li><a href="#time-travel">Time travel</a></li>
+<li><a href="#tables">List tables <span class="verb get">GET</span></a></li>
+<li><a href="#export">Export the database <span class="verb get">GET</span></a></li>
+</ul>
+<h2>Files</h2>
+<ul>
+<li><a href="#put-file">Store a file <span class="verb put">PUT</span></a></li>
+<li><a href="#list-files">List files <span class="verb get">GET</span></a></li>
+<li><a href="#get-file">Read a file <span class="verb get">GET</span></a></li>
+<li><a href="#delete-file">Delete a file <span class="verb delete">DELETE</span></a></li>
+<li><a href="#big-files">Big files</a></li>
+</ul>
+<h2>Reference</h2>
+<ul>
+<li><a href="#errors">Errors</a></li>
+<li><a href="#error-codes">Error codes</a></li>
+<li><a href="#limits">Limits</a></li>
+<li><a href="#sdks">Client files</a></li>
+<li><a href="#example">A full example</a></li>
+</ul>
+</nav>
+<main id="content" tabindex="-1">
+<h1>API documentation</h1>
+<section id="quick-start">
+<div class="prose">
+<h2>Quick start</h2>
+<p class="lead">The API runs SQL and stores files in one of your storages, from any program that can send HTTP requests. A storage works through its API key at any time. Nobody has to open it in the dashboard first.</p>
+<ol class="numbered">
+<li><p><b>Create a storage.</b> Connect Lichess in the <a href="/">dashboard</a>, create a storage and keep its storage key somewhere safe.</p></li>
+<li><p><b>Create its API key</b> on the storage's Connect page. It is shown once. Put it in an environment variable, never in your code.</p></li>
+<li><p><b>Send a request.</b> The example makes a table, adds a row and reads it back.</p></li>
+</ol>
+<p>The base address is <code data-base>http://127.0.0.1:8347/api/v1</code>. The curl examples work in any POSIX shell, such as Git Bash on Windows. The other languages use the small <a href="#sdks">client files</a>.</p>
+</div>
+<div class="samples">
+<div class="examples" data-label="Set up" data-setup>
+<pre data-lang="bash" data-name="curl">export CHESSDB_API_KEY="cdbapi_your_key"
+
+curl http://127.0.0.1:8347/api/v1/sql \
+  -H "Authorization: Bearer $CHESSDB_API_KEY" \
+  -d '{"statements": [
+    {"sql": "CREATE TABLE openings (id INTEGER PRIMARY KEY, name TEXT, eco TEXT)"},
+    {"sql": "INSERT INTO openings (name, eco) VALUES (?, ?)", "params": ["Ruy Lopez", "C60"]}
+  ]}'
+
+curl http://127.0.0.1:8347/api/v1/sql \
+  -H "Authorization: Bearer $CHESSDB_API_KEY" \
+  -d '{"sql": "SELECT * FROM openings"}'</pre>
+<pre data-lang="javascript" data-name="JavaScript">import { Client } from './chessdb.mjs';
+
+const server = 'http://127.0.0.1:8347';
+const apiKey = process.env.CHESSDB_API_KEY;
+const db = new Client(server, apiKey);
+
+await db.sql('CREATE TABLE openings (id INTEGER PRIMARY KEY, name TEXT, eco TEXT)');
+await db.sql('INSERT INTO openings (name, eco) VALUES (?, ?)', ['Ruy Lopez', 'C60']);
+
+const { results } = await db.sql('SELECT * FROM openings');
+console.log(results[0].rows); // [[1, 'Ruy Lopez', 'C60']]</pre>
+<pre data-lang="python" data-name="Python">import os
+from chessdb import Client
+
+server = "http://127.0.0.1:8347"
+api_key = os.environ["CHESSDB_API_KEY"]
+db = Client(server, api_key)
+
+db.sql("CREATE TABLE openings (id INTEGER PRIMARY KEY, name TEXT, eco TEXT)")
+db.sql("INSERT INTO openings (name, eco) VALUES (?, ?)", ["Ruy Lopez", "C60"])
+
+reply = db.sql("SELECT * FROM openings")
+print(reply["results"][0]["rows"])  # [[1, 'Ruy Lopez', 'C60']]</pre>
+<pre data-lang="go" data-name="Go">package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+
+	chessdb "github.com/SayanNnd/Chess-DB/sdk/go"
+)
+
+const server = "http://127.0.0.1:8347"
+
+var (
+	ctx    = context.Background()
+	apiKey = os.Getenv("CHESSDB_API_KEY")
+	db     = chessdb.New(server, apiKey)
+)
+
+func main() {
+	_, err := db.SQL(ctx, `CREATE TABLE openings (id INTEGER PRIMARY KEY, name TEXT, eco TEXT)`)
+	if err != nil {
+		log.Fatal(err)
+	}
+	_, err = db.SQL(ctx, `INSERT INTO openings (name, eco) VALUES (?, ?)`, "Ruy Lopez", "C60")
+	if err != nil {
+		log.Fatal(err)
+	}
+	reply, err := db.SQL(ctx, `SELECT * FROM openings`)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(reply.Results[0].Rows) // [[1 Ruy Lopez C60]]
+}</pre>
+</div>
+</div>
+</section>
+
+<section id="authentication">
+<div class="prose">
+<h2>Authentication</h2>
+<p>Send the API key of the storage in the <code>Authorization</code> header of every request. A key belongs to one storage, so no request names a storage.</p>
+<div class="callout warn" role="note"><div class="text"><p><b>An API key gives full access.</b> Whoever has it can read, change and delete everything in that storage. Keep it as safe as the storage key.</p></div></div>
+<ul class="bullets">
+<li>Do not put it in browser code, a mobile app, a URL or a repository. Call Chess-DB from your own server.</li>
+<li>If it leaks, replace it on the Connect page. The old key stops working at once.</li>
+<li>Browsers on other websites are refused with status 403, so there is no CORS setup.</li>
+<li>Locking a storage in the dashboard, signing out or restarting the server does not stop its API key. Only revoking the key does.</li>
+</ul>
+</div>
+<div class="samples">
+<div class="examples" data-label="A request with a key">
+<pre data-lang="bash" data-name="curl">curl http://127.0.0.1:8347/api/v1/files \
+  -H "Authorization: Bearer $CHESSDB_API_KEY"</pre>
+<pre data-lang="javascript" data-name="JavaScript">const response = await fetch(`${server}/api/v1/files`, {
+  headers: { Authorization: `Bearer ${apiKey}` },
+});
+console.log(response.status); // 200</pre>
+<pre data-lang="python" data-name="Python">import urllib.request
+
+request = urllib.request.Request(
+    server + "/api/v1/files",
+    headers={"Authorization": "Bearer " + api_key},
+)
+with urllib.request.urlopen(request) as response:
+    print(response.status)  # 200</pre>
+<pre data-lang="go" data-name="Go">req, err := http.NewRequest("GET", server+"/api/v1/files", nil)
+if err != nil {
+	log.Fatal(err)
+}
+req.Header.Set("Authorization", "Bearer "+apiKey)
+res, err := http.DefaultClient.Do(req)
+if err != nil {
+	log.Fatal(err)
+}
+defer res.Body.Close()
+fmt.Println(res.StatusCode) // 200</pre>
+</div>
+</div>
+</section>
+
+<section id="speed">
+<div class="prose">
+<h2>Speed and first requests</h2>
+<p>The database is held in memory while programs use it, so reads do not touch Lichess. A write returns after its games are on Lichess and were checked there, which takes seconds rather than milliseconds.</p>
+<div class="scroll"><table><thead><tr><th scope="col">Request</th><th scope="col">Time</th></tr></thead><tbody>
+<tr><td><code>SELECT</code>, storage in memory</td><td>about 0.6 ms on the server</td></tr>
+<tr><td>First request after a quiet time or a restart</td><td>about 1 to 3 seconds, because the storage is read from Lichess</td></tr>
+<tr><td>A write</td><td>as long as Lichess takes, and longer for more games</td></tr>
+</tbody></table></div>
+<p>The first number was measured. The second is an estimate: the first request sends 6 requests to Lichess one after the other, and all other work took 47 ms. A long history takes more.</p>
+<p>A request waits up to 25 seconds for a storage to load. After that it gets status 503 with the code <code>loading</code>, and loading goes on. Try again after <code>Retry-After</code> seconds. Give your client a timeout of a few minutes for writes; the client files use three.</p>
+</div>
+</section>
+
+<section id="sql">
+<div class="prose">
+<h2>Run SQL</h2>
+<p class="route" data-route="POST /sql"><b class="post">POST</b> <code>/api/v1/sql</code></p>
+<p>Runs one request as one transaction: every statement works, or nothing changes. The database is SQLite.</p>
+<h3>Request body</h3>
+<div class="scroll"><table><thead><tr><th scope="col">Field</th><th scope="col">Type</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>sql</code></td><td>string</td><td>One statement, or several separated by <code>;</code></td></tr>
+<tr><td><code>params</code></td><td>array</td><td>Values for the <code>?</code> marks of a single statement, in order</td></tr>
+<tr><td><code>statements</code></td><td>array</td><td>Several statements with their own parameters, see <a href="#batch">batches</a></td></tr>
+<tr><td><code>at</code></td><td>number</td><td>Read the database as it was after this commit, see <a href="#time-travel">time travel</a></td></tr>
+</tbody></table></div>
+<p>Always pass values as parameters. Never join them into the SQL text.</p>
+<h3>Response</h3>
+<div class="scroll"><table><thead><tr><th scope="col">Field</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>results</code></td><td>One entry for each statement, with <code>columns</code>, <code>rows</code>, <code>changes</code>, and <code>lastInsertId</code> after an insert</td></tr>
+<tr><td><code>results[].truncated</code></td><td>True if there were more rows than one reply holds: 1,000 rows or 1 MiB</td></tr>
+<tr><td><code>commit</code></td><td>The number of the commit. Missing if nothing changed</td></tr>
+<tr><td><code>games</code></td><td>How many chess games the change took. Reads take none</td></tr>
+<tr><td><code>ms</code></td><td>Time on the server</td></tr>
+</tbody></table></div>
+</div>
+<div class="samples">
+<div class="examples" data-label="Query with parameters">
+<pre data-lang="bash" data-name="curl">curl http://127.0.0.1:8347/api/v1/sql \
+  -H "Authorization: Bearer $CHESSDB_API_KEY" \
+  -d '{"sql": "SELECT id, name FROM openings WHERE eco = ?", "params": ["C60"]}'</pre>
+<pre data-lang="javascript" data-name="JavaScript">const { results } = await db.sql(
+  'SELECT id, name FROM openings WHERE eco = ?', ['C60']);
+
+for (const [id, name] of results[0].rows) console.log(id, name);</pre>
+<pre data-lang="python" data-name="Python">reply = db.sql("SELECT id, name FROM openings WHERE eco = ?", ["C60"])
+
+for id, name in reply["results"][0]["rows"]:
+    print(id, name)</pre>
+<pre data-lang="go" data-name="Go">reply, err := db.SQL(ctx, `SELECT id, name FROM openings WHERE eco = ?`, "C60")
+if err != nil {
+	log.Fatal(err)
+}
+for _, row := range reply.Results[0].Rows {
+	fmt.Println(row[0], row[1])
+}</pre>
+</div>
+<div class="examples" data-label="Response">
+<pre data-lang="json" data-name="Response">{
+  "results": [
+    {
+      "columns": ["id", "name"],
+      "rows": [[1, "Ruy Lopez"]],
+      "changes": 0
+    }
+  ],
+  "games": 0,
+  "ms": 0.534
+}</pre>
+</div>
+</div>
+</section>
+
+<section id="values">
+<div class="prose">
+<h2>Values and types</h2>
+<p>JSON has fewer types than SQLite. This is how they map in both directions.</p>
+<div class="scroll"><table><thead><tr><th scope="col">SQLite</th><th scope="col">JSON</th><th scope="col">Notes</th></tr></thead><tbody>
+<tr><td><code>NULL</code></td><td><code>null</code></td><td></td></tr>
+<tr><td><code>INTEGER</code></td><td>number</td><td>Up to 64 bits. <code>true</code> and <code>false</code> are stored as 1 and 0</td></tr>
+<tr><td><code>REAL</code></td><td>number</td><td>A number with a point or exponent</td></tr>
+<tr><td><code>TEXT</code></td><td>string</td><td></td></tr>
+<tr><td><code>BLOB</code></td><td><code>{"base64": "..."}</code></td><td>The client files take and return bytes</td></tr>
+</tbody></table></div>
+<p>JavaScript loses digits of integers over 2<sup>53</sup>. The JavaScript client returns those as <code>BigInt</code>, and the Go client returns numbers as <code>json.Number</code>.</p>
+</div>
+<div class="samples">
+<div class="examples" data-label="Bytes and null">
+<pre data-lang="bash" data-name="curl">curl http://127.0.0.1:8347/api/v1/sql \
+  -H "Authorization: Bearer $CHESSDB_API_KEY" \
+  -d '{"sql": "SELECT ?, ?, ?", "params": [null, 2.5, {"base64": "AP8="}]}'</pre>
+<pre data-lang="javascript" data-name="JavaScript">const reply = await db.sql('SELECT ?, ?, ?', [null, 2.5, new Uint8Array([0, 255])]);
+console.log(reply.results[0].rows); // [[null, 2.5, Uint8Array [0, 255]]]</pre>
+<pre data-lang="python" data-name="Python">reply = db.sql("SELECT ?, ?, ?", [None, 2.5, b"\x00\xff"])
+print(reply["results"][0]["rows"])  # [[None, 2.5, b'\x00\xff']]</pre>
+<pre data-lang="go" data-name="Go">reply, err := db.SQL(ctx, `SELECT ?, ?, ?`, nil, 2.5, []byte{0, 255})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(reply.Results[0].Rows) // [[&lt;nil&gt; 2.5 [0 255]]]</pre>
+</div>
+</div>
+</section>
+
+<section id="batch">
+<div class="prose">
+<h2>Batches</h2>
+<p>Send several statements with their own parameters in <code>statements</code>. They are one transaction and one commit, so they are packed together and take fewer games than separate requests. If one fails, none of them happened.</p>
+<p>Do not write <code>BEGIN</code> or <code>COMMIT</code> yourself: a request already is a transaction, and those statements are refused, as are <code>ATTACH</code> and most <code>PRAGMA</code> statements.</p>
+</div>
+<div class="samples">
+<div class="examples" data-label="Two inserts in one commit">
+<pre data-lang="bash" data-name="curl">curl http://127.0.0.1:8347/api/v1/sql \
+  -H "Authorization: Bearer $CHESSDB_API_KEY" \
+  -d '{"statements": [
+  {"sql": "INSERT INTO openings (name, eco) VALUES (?, ?)", "params": ["Sicilian Defence", "B20"]},
+  {"sql": "INSERT INTO openings (name, eco) VALUES (?, ?)", "params": ["French Defence", "C00"]}
+]}'</pre>
+<pre data-lang="javascript" data-name="JavaScript">const saved = await fetch(`${server}/api/v1/sql`, {
+  method: 'POST',
+  headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    statements: [
+      { sql: 'INSERT INTO openings (name, eco) VALUES (?, ?)', params: ['Sicilian Defence', 'B20'] },
+      { sql: 'INSERT INTO openings (name, eco) VALUES (?, ?)', params: ['French Defence', 'C00'] },
+    ],
+  }),
+});
+const { commit, games } = await saved.json();
+console.log(`commit ${commit} took ${games} games`);</pre>
+<pre data-lang="python" data-name="Python">import json
+import urllib.request
+
+add = "INSERT INTO openings (name, eco) VALUES (?, ?)"
+request = urllib.request.Request(
+    server + "/api/v1/sql",
+    data=json.dumps({"statements": [
+        {"sql": add, "params": ["Sicilian Defence", "B20"]},
+        {"sql": add, "params": ["French Defence", "C00"]},
+    ]}).encode(),
+    headers={"Authorization": "Bearer " + api_key},
+)
+with urllib.request.urlopen(request) as response:
+    saved = json.load(response)
+print(f"commit {saved['commit']} took {saved['games']} games")</pre>
+<pre data-lang="go" data-name="Go">body := `{"statements": [
+  {"sql": "INSERT INTO openings (name, eco) VALUES (?, ?)", "params": ["Sicilian Defence", "B20"]},
+  {"sql": "INSERT INTO openings (name, eco) VALUES (?, ?)", "params": ["French Defence", "C00"]}
+]}`
+req, err := http.NewRequest("POST", server+"/api/v1/sql", strings.NewReader(body))
+if err != nil {
+	log.Fatal(err)
+}
+req.Header.Set("Authorization", "Bearer "+apiKey)
+res, err := http.DefaultClient.Do(req)
+if err != nil {
+	log.Fatal(err)
+}
+defer res.Body.Close()
+var saved struct{ Commit, Games int }
+if err := json.NewDecoder(res.Body).Decode(&amp;saved); err != nil {
+	log.Fatal(err)
+}
+fmt.Printf("commit %d took %d games\n", saved.Commit, saved.Games)</pre>
+</div>
+<div class="examples" data-label="Response">
+<pre data-lang="json" data-name="Response">{
+  "results": [
+    { "columns": [], "rows": [], "changes": 1, "lastInsertId": 2 },
+    { "columns": [], "rows": [], "changes": 1, "lastInsertId": 3 }
+  ],
+  "commit": 3,
+  "games": 3,
+  "ms": 1840.2
+}</pre>
+</div>
+</div>
+</section>
+
+<section id="time-travel">
+<div class="prose">
+<h2>Time travel</h2>
+<p>Every write is a commit with a number, starting at 1. Pass a number as <code>at</code> to read the database as it was right after that commit. It works for SQL, for the list of tables and for exports, and it takes no games.</p>
+<p>An earlier version is read only. To make it the current one, use Restore on the History page of the dashboard. Files have their own commits in the same row of numbers, but <code>at</code> only changes the database.</p>
+</div>
+<div class="samples">
+<div class="examples" data-label="The table after commit 2">
+<pre data-lang="bash" data-name="curl">curl http://127.0.0.1:8347/api/v1/sql \
+  -H "Authorization: Bearer $CHESSDB_API_KEY" \
+  -d '{"sql": "SELECT count(*) FROM openings", "at": 2}'</pre>
+<pre data-lang="javascript" data-name="JavaScript">const before = await fetch(`${server}/api/v1/sql`, {
+  method: 'POST',
+  headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ sql: 'SELECT count(*) FROM openings', at: 2 }),
+});
+console.log((await before.json()).results[0].rows);</pre>
+<pre data-lang="python" data-name="Python">import json
+import urllib.request
+
+request = urllib.request.Request(
+    server + "/api/v1/sql",
+    data=json.dumps({"sql": "SELECT count(*) FROM openings", "at": 2}).encode(),
+    headers={"Authorization": "Bearer " + api_key},
+)
+with urllib.request.urlopen(request) as response:
+    print(json.load(response)["results"][0]["rows"])</pre>
+<pre data-lang="go" data-name="Go">req, err := http.NewRequest("POST", server+"/api/v1/sql",
+	strings.NewReader(`{"sql": "SELECT count(*) FROM openings", "at": 2}`))
+if err != nil {
+	log.Fatal(err)
+}
+req.Header.Set("Authorization", "Bearer "+apiKey)
+res, err := http.DefaultClient.Do(req)
+if err != nil {
+	log.Fatal(err)
+}
+defer res.Body.Close()
+text, err := io.ReadAll(res.Body)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Printf("%s\n", text)</pre>
+</div>
+</div>
+</section>
+
+<section id="tables">
+<div class="prose">
+<h2>List tables</h2>
+<p class="route" data-route="GET /tables"><b class="get">GET</b> <code>/api/v1/tables</code></p>
+<p>Returns tables, views and indexes, with their SQL and columns.</p>
+<h3>Query</h3>
+<div class="scroll"><table><thead><tr><th scope="col">Name</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>at</code></td><td>Optional. The number of a commit, for <a href="#time-travel">time travel</a></td></tr>
+</tbody></table></div>
+<h3>Response</h3>
+<div class="scroll"><table><thead><tr><th scope="col">Field</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>type</code></td><td><code>table</code>, <code>view</code>, <code>index</code> or <code>trigger</code></td></tr>
+<tr><td><code>table</code></td><td>The table that an index or trigger belongs to</td></tr>
+<tr><td><code>rows</code></td><td>Number of rows. Only for tables</td></tr>
+<tr><td><code>columns</code></td><td><code>name</code>, <code>type</code>, <code>notNull</code>, and <code>key</code> for the primary key</td></tr>
+<tr><td><code>sql</code></td><td>The statement that made it</td></tr>
+</tbody></table></div>
+</div>
+<div class="samples">
+<div class="examples" data-label="List tables">
+<pre data-lang="bash" data-name="curl">curl http://127.0.0.1:8347/api/v1/tables \
+  -H "Authorization: Bearer $CHESSDB_API_KEY"</pre>
+<pre data-lang="javascript" data-name="JavaScript">const list = await fetch(`${server}/api/v1/tables`, {
+  headers: { Authorization: `Bearer ${apiKey}` },
+});
+for (const table of (await list.json()).tables) console.log(table.name, table.rows);</pre>
+<pre data-lang="python" data-name="Python">import json
+import urllib.request
+
+request = urllib.request.Request(
+    server + "/api/v1/tables",
+    headers={"Authorization": "Bearer " + api_key},
+)
+with urllib.request.urlopen(request) as response:
+    for table in json.load(response)["tables"]:
+        print(table["name"], table.get("rows"))</pre>
+<pre data-lang="go" data-name="Go">req, err := http.NewRequest("GET", server+"/api/v1/tables", nil)
+if err != nil {
+	log.Fatal(err)
+}
+req.Header.Set("Authorization", "Bearer "+apiKey)
+res, err := http.DefaultClient.Do(req)
+if err != nil {
+	log.Fatal(err)
+}
+defer res.Body.Close()
+var list struct {
+	Tables []struct {
+		Name string
+		Rows int
+	}
+}
+if err := json.NewDecoder(res.Body).Decode(&amp;list); err != nil {
+	log.Fatal(err)
+}
+for _, table := range list.Tables {
+	fmt.Println(table.Name, table.Rows)
+}</pre>
+</div>
+<div class="examples" data-label="Response">
+<pre data-lang="json" data-name="Response">{
+  "tables": [
+    {
+      "name": "openings",
+      "type": "table",
+      "sql": "CREATE TABLE openings (id INTEGER PRIMARY KEY, name TEXT, eco TEXT)",
+      "table": "openings",
+      "rows": 3,
+      "columns": [
+        { "name": "id", "type": "INTEGER", "notNull": false, "key": true },
+        { "name": "name", "type": "TEXT", "notNull": false, "key": false },
+        { "name": "eco", "type": "TEXT", "notNull": false, "key": false }
+      ]
+    }
+  ]
+}</pre>
+</div>
+</div>
+</section>
+
+<section id="export">
+<div class="prose">
+<h2>Export the database</h2>
+<p class="route" data-route="GET /export"><b class="get">GET</b> <code>/api/v1/export</code></p>
+<p>Returns the whole database as a normal SQLite file, which any SQLite program can open. It contains no files.</p>
+<h3>Query</h3>
+<div class="scroll"><table><thead><tr><th scope="col">Name</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>at</code></td><td>Optional. The number of a commit, for <a href="#time-travel">time travel</a></td></tr>
+</tbody></table></div>
+<p>The type is <code>application/vnd.sqlite3</code>. The copy is not encrypted, so keep it as safe as the data in it.</p>
+</div>
+<div class="samples">
+<div class="examples" data-label="Save a copy">
+<pre data-lang="bash" data-name="curl">curl http://127.0.0.1:8347/api/v1/export \
+  -H "Authorization: Bearer $CHESSDB_API_KEY" \
+  -o backup.sqlite</pre>
+<pre data-lang="javascript" data-name="JavaScript">import { writeFile } from 'node:fs/promises';
+
+const copy = await fetch(`${server}/api/v1/export`, {
+  headers: { Authorization: `Bearer ${apiKey}` },
+});
+await writeFile('backup.sqlite', Buffer.from(await copy.arrayBuffer()));</pre>
+<pre data-lang="python" data-name="Python">import urllib.request
+
+request = urllib.request.Request(
+    server + "/api/v1/export",
+    headers={"Authorization": "Bearer " + api_key},
+)
+with urllib.request.urlopen(request) as response:
+    with open("backup.sqlite", "wb") as file:
+        file.write(response.read())</pre>
+<pre data-lang="go" data-name="Go">req, err := http.NewRequest("GET", server+"/api/v1/export", nil)
+if err != nil {
+	log.Fatal(err)
+}
+req.Header.Set("Authorization", "Bearer "+apiKey)
+res, err := http.DefaultClient.Do(req)
+if err != nil {
+	log.Fatal(err)
+}
+defer res.Body.Close()
+data, err := io.ReadAll(res.Body)
+if err != nil {
+	log.Fatal(err)
+}
+if err := os.WriteFile("backup.sqlite", data, 0o600); err != nil {
+	log.Fatal(err)
+}</pre>
+</div>
+</div>
+</section>
+
+<section id="put-file">
+<div class="prose">
+<h2>Store a file</h2>
+<p class="route" data-route="PUT /files/{name...}"><b class="put">PUT</b> <code>/api/v1/files/{name...}</code></p>
+<p>The body is the content, as it is. The name is the rest of the path, and <code>/</code> makes folders. An existing file with the name is replaced.</p>
+<ul class="bullets">
+<li>A name has 1 to 512 bytes, with no backslashes, control characters, or empty, <code>.</code> or <code>..</code> parts. Percent-encode other characters in the URL.</li>
+<li><code>Content-Type</code> is kept and sent back on download. Without it, it is <code>application/octet-stream</code>.</li>
+</ul>
+<h3>Query</h3>
+<div class="scroll"><table><thead><tr><th scope="col">Name</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>dry=1</code></td><td>Store nothing, only answer what it would take</td></tr>
+<tr><td><code>queue=1</code></td><td>Accept a big file and send it over several days, see <a href="#big-files">big files</a></td></tr>
+</tbody></table></div>
+<h3>Response</h3>
+<div class="scroll"><table><thead><tr><th scope="col">Status</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>201</code></td><td>Stored under a new name</td></tr>
+<tr><td><code>200</code></td><td>Replaced, or the answer to <code>dry=1</code></td></tr>
+<tr><td><code>202</code></td><td>Accepted, and on its way to Lichess</td></tr>
+</tbody></table></div><div class="scroll"><table><thead><tr><th scope="col">Field</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>size</code>, <code>compressed</code></td><td>Bytes before and after compression</td></tr>
+<tr><td><code>games</code></td><td>Chess games it takes</td></tr>
+<tr><td><code>direct</code></td><td>True if it is small enough to send at once</td></tr>
+<tr><td><code>days</code></td><td>Estimated days in the queue, or 0</td></tr>
+<tr><td><code>left</code></td><td>Games left today</td></tr>
+<tr><td><code>free</code></td><td>Bytes left in the account</td></tr>
+<tr><td><code>replaces</code></td><td>True if a file with this name existed</td></tr>
+<tr><td><code>queued</code></td><td>The id of the queue entry, for big files</td></tr>
+</tbody></table></div>
+</div>
+<div class="samples">
+<div class="examples" data-label="Store a file">
+<pre data-lang="bash" data-name="curl">curl http://127.0.0.1:8347/api/v1/files/notes/italian.pgn \
+  -H "Authorization: Bearer $CHESSDB_API_KEY" \
+  -H "Content-Type: text/plain" \
+  -T italian.pgn</pre>
+<pre data-lang="javascript" data-name="JavaScript">import { readFile } from 'node:fs/promises';
+
+await db.put('notes/italian.pgn', await readFile('italian.pgn'), 'text/plain');</pre>
+<pre data-lang="python" data-name="Python">with open("italian.pgn", "rb") as file:
+    db.put("notes/italian.pgn", file.read(), "text/plain")</pre>
+<pre data-lang="go" data-name="Go">data, err := os.ReadFile("italian.pgn")
+if err != nil {
+	log.Fatal(err)
+}
+if err := db.Put(ctx, "notes/italian.pgn", "text/plain", data); err != nil {
+	log.Fatal(err)
+}</pre>
+</div>
+<div class="examples" data-label="Response">
+<pre data-lang="json" data-name="Response">{
+  "size": 1560,
+  "compressed": 412,
+  "games": 2,
+  "direct": true,
+  "days": 0,
+  "left": 498,
+  "replaces": false,
+  "free": 5242068
+}</pre>
+</div>
+</div>
+</section>
+
+<section id="list-files">
+<div class="prose">
+<h2>List files</h2>
+<p class="route" data-route="GET /files"><b class="get">GET</b> <code>/api/v1/files</code></p>
+<p>Returns the newest version of every file, sorted by name.</p>
+<h3>Query</h3>
+<div class="scroll"><table><thead><tr><th scope="col">Name</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>prefix</code></td><td>Optional. Only names that start with this, such as <code>notes/</code></td></tr>
+</tbody></table></div>
+<h3>Response</h3>
+<div class="scroll"><table><thead><tr><th scope="col">Field</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>name</code>, <code>type</code></td><td>The name, and the type that it was stored with</td></tr>
+<tr><td><code>size</code></td><td>Bytes before compression</td></tr>
+<tr><td><code>time</code></td><td>When it was stored, in UTC</td></tr>
+<tr><td><code>sha256</code></td><td>Checksum of the content, in hex</td></tr>
+<tr><td><code>games</code></td><td>Chess games that hold it</td></tr>
+<tr><td><code>uploading</code></td><td>True for a big file that is not completely on Lichess yet</td></tr>
+</tbody></table></div>
+</div>
+<div class="samples">
+<div class="examples" data-label="List a folder">
+<pre data-lang="bash" data-name="curl">curl "http://127.0.0.1:8347/api/v1/files?prefix=notes/" \
+  -H "Authorization: Bearer $CHESSDB_API_KEY"</pre>
+<pre data-lang="javascript" data-name="JavaScript">for (const file of await db.files('notes/')) console.log(file.name, file.size);</pre>
+<pre data-lang="python" data-name="Python">for file in db.files("notes/"):
+    print(file["name"], file["size"])</pre>
+<pre data-lang="go" data-name="Go">files, err := db.Files(ctx, "notes/")
+if err != nil {
+	log.Fatal(err)
+}
+for _, file := range files {
+	fmt.Println(file.Name, file.Size)
+}</pre>
+</div>
+<div class="examples" data-label="Response">
+<pre data-lang="json" data-name="Response">{
+  "files": [
+    {
+      "name": "notes/italian.pgn",
+      "type": "text/plain",
+      "size": 1560,
+      "time": "2026-12-31T02:31:53.449Z",
+      "sha256": "dcb8f3b3bc67365009ec46fdc4e9384a14688d0516aebaf5c57515c5a0a50a6e",
+      "games": 2
+    }
+  ]
+}</pre>
+</div>
+</div>
+</section>
+
+<section id="get-file">
+<div class="prose">
+<h2>Read a file</h2>
+<p class="route" data-route="GET /files/{name...}"><b class="get">GET</b> <code>/api/v1/files/{name...}</code></p>
+<p>Returns the content with the type it was stored with. A file is read from Lichess and decrypted on the server, so a big one takes a moment. Its checksum is verified before anything is sent.</p>
+<p>The header <code>X-Chess-DB-Uploading: 1</code> means that the file is not completely on Lichess yet. You still get all of it.</p>
+</div>
+<div class="samples">
+<div class="examples" data-label="Read a file">
+<pre data-lang="bash" data-name="curl">curl http://127.0.0.1:8347/api/v1/files/notes/italian.pgn \
+  -H "Authorization: Bearer $CHESSDB_API_KEY" \
+  -o copy.pgn</pre>
+<pre data-lang="javascript" data-name="JavaScript">const content = await db.get('notes/italian.pgn'); // a Uint8Array
+console.log(new TextDecoder().decode(content));</pre>
+<pre data-lang="python" data-name="Python">content = db.get("notes/italian.pgn")  # bytes
+print(content.decode())</pre>
+<pre data-lang="go" data-name="Go">content, err := db.Get(ctx, "notes/italian.pgn")
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Printf("%s\n", content)</pre>
+</div>
+</div>
+</section>
+
+<section id="delete-file">
+<div class="prose">
+<h2>Delete a file</h2>
+<p class="route" data-route="DELETE /files/{name...}"><b class="delete">DELETE</b> <code>/api/v1/files/{name...}</code></p>
+<p>Deletes a file for good and answers with status 204. Its games are deleted from Lichess in the background. A big file that is still being sent has to be cancelled in the dashboard first.</p>
+<p>Games that were sent today still count for today.</p>
+</div>
+<div class="samples">
+<div class="examples" data-label="Delete a file">
+<pre data-lang="bash" data-name="curl">curl -X DELETE http://127.0.0.1:8347/api/v1/files/notes/italian.pgn \
+  -H "Authorization: Bearer $CHESSDB_API_KEY"</pre>
+<pre data-lang="javascript" data-name="JavaScript">await db.delete('notes/italian.pgn');</pre>
+<pre data-lang="python" data-name="Python">db.delete("notes/italian.pgn")</pre>
+<pre data-lang="go" data-name="Go">if err := db.Delete(ctx, "notes/italian.pgn"); err != nil {
+	log.Fatal(err)
+}</pre>
+</div>
+</div>
+</section>
+
+<section id="big-files">
+<div class="prose">
+<h2>Big files</h2>
+<p>A file of more than 16 KiB after compression does not fit in a normal request. Without <code>queue=1</code> you get status 413 with the code <code>needs_queue</code>, and the message says how many games and days it takes.</p>
+<p>With <code>queue=1</code> the server keeps an encrypted copy and sends a part of it every day. The answer has status 202, and the file can be read right away. One big file at a time can be on its way for each account. Follow, pause or cancel it in the dashboard.</p>
+</div>
+<div class="samples">
+<div class="examples" data-label="Ask first, then queue">
+<pre data-lang="bash" data-name="curl"># How many games and days would it take?
+curl "http://127.0.0.1:8347/api/v1/files/book.bin?dry=1" \
+  -H "Authorization: Bearer $CHESSDB_API_KEY" -T book.bin
+
+curl "http://127.0.0.1:8347/api/v1/files/book.bin?queue=1" \
+  -H "Authorization: Bearer $CHESSDB_API_KEY" -T book.bin</pre>
+<pre data-lang="javascript" data-name="JavaScript">import { readFile } from 'node:fs/promises';
+
+const queued = await db.put('book.bin', await readFile('book.bin'), undefined, { queue: true });
+console.log(queued ? 'on its way' : 'stored');</pre>
+<pre data-lang="python" data-name="Python">with open("book.bin", "rb") as file:
+    queued = db.put("book.bin", file.read(), queue=True)
+print("on its way" if queued else "stored")</pre>
+<pre data-lang="go" data-name="Go">data, err := os.ReadFile("book.bin")
+if err != nil {
+	log.Fatal(err)
+}
+queued, err := db.PutQueued(ctx, "book.bin", "", data)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(queued)</pre>
+</div>
+<div class="examples" data-label="Response">
+<pre data-lang="json" data-name="Response">{
+  "size": 60000,
+  "compressed": 60021,
+  "games": 622,
+  "direct": false,
+  "days": 2,
+  "left": 498,
+  "replaces": false,
+  "free": 5181979,
+  "queued": "7c2bb593850b6b1f"
+}</pre>
+</div>
+</div>
+</section>
+
+<section id="errors">
+<div class="prose">
+<h2>Errors</h2>
+<p>An error has a status of 400 or more and a JSON body. <code>error</code> is a sentence for people and may change. <code>code</code> is for programs and does not.</p>
+<p>If waiting helps, <code>retryAt</code> says until when, and the <code>Retry-After</code> header says the same in seconds. Every 503 has both. An unknown path answers 404 in plain text.</p>
+</div>
+<div class="samples">
+<div class="examples" data-label="Handle an error">
+<pre data-lang="bash" data-name="curl"># Shows the status and the body
+curl -i http://127.0.0.1:8347/api/v1/files/missing.txt \
+  -H "Authorization: Bearer $CHESSDB_API_KEY"</pre>
+<pre data-lang="javascript" data-name="JavaScript">import { ChessDBError } from './chessdb.mjs';
+
+try {
+  await db.get('missing.txt');
+} catch (err) {
+  if (!(err instanceof ChessDBError)) throw err;
+  console.log(err.status, err.code, err.retryAt); // 404 'not_found' undefined
+}</pre>
+<pre data-lang="python" data-name="Python">from chessdb import ChessDBError
+
+try:
+    db.get("missing.txt")
+except ChessDBError as err:
+    print(err.status, err.code, err.retry_at)  # 404 not_found None</pre>
+<pre data-lang="go" data-name="Go">_, err := db.Get(ctx, "missing.txt")
+var failed *chessdb.Error
+if errors.As(err, &amp;failed) {
+	fmt.Println(failed.Status, failed.Code) // 404 not_found
+}</pre>
+</div>
+<div class="examples" data-label="Response">
+<pre data-lang="json" data-name="Response">{
+  "code": "daily_limit",
+  "error": "this needs 12 games, and your account has 3 of 500 left today. There is room again at 2027-01-01T08:01:00Z",
+  "retryAt": "2027-01-01T08:01:00Z"
+}</pre>
+</div>
+</div>
+</section>
+
+<section id="error-codes">
+<div class="prose">
+<h2>Error codes</h2>
+<div class="scroll"><table><thead><tr><th scope="col">Status</th><th scope="col">Code</th><th scope="col">Meaning</th><th scope="col">What to do</th></tr></thead><tbody>
+<tr><td><code>400</code></td><td><code>bad_request</code></td><td>The SQL, JSON, parameters or file name are wrong</td><td>Read <code>error</code>, fix the request</td></tr>
+<tr><td><code>401</code></td><td><code>invalid_api_key</code></td><td>No key was sent, or it was replaced or revoked</td><td>Check the header, or make a new key</td></tr>
+<tr><td><code>401</code></td><td><code>not_signed_in</code></td><td>Only the dashboard gives this one</td><td>Sign in</td></tr>
+<tr><td><code>403</code></td><td><code>forbidden</code></td><td>The request came from another website, by another address, or from an account that is not invited</td><td>Call from a server, by the public address</td></tr>
+<tr><td><code>403</code></td><td><code>suspended</code></td><td>The operator suspended the account. Reading still works</td><td>Ask the operator</td></tr>
+<tr><td><code>403</code></td><td><code>notice_not_accepted</code></td><td>The fair-use notice was not accepted yet</td><td>Accept it in the dashboard</td></tr>
+<tr><td><code>404</code></td><td><code>not_found</code></td><td>No such file or commit</td><td>Check the name</td></tr>
+<tr><td><code>409</code></td><td><code>conflict</code></td><td>A file with this name, or another big file, is still being sent</td><td>Wait, or cancel that one</td></tr>
+<tr><td><code>409</code></td><td><code>lichess_not_connected</code></td><td>The account has no Lichess connection</td><td>Connect it in the dashboard</td></tr>
+<tr><td><code>409</code></td><td><code>api_key_outdated</code></td><td>The key is from an older version of Chess-DB</td><td>Replace it, or use it once while the storage is open in the dashboard</td></tr>
+<tr><td><code>413</code></td><td><code>too_large</code></td><td>The file, request, or change is over a <a href="#limits">size limit</a></td><td>Make it smaller, or split it</td></tr>
+<tr><td><code>413</code></td><td><code>needs_queue</code></td><td>The file is too big to send at once</td><td>Send it with <code>queue=1</code></td></tr>
+<tr><td><code>413</code></td><td><code>account_full</code></td><td>The account has no space left</td><td>Delete files or storages</td></tr>
+<tr><td><code>413, 429</code></td><td><code>daily_limit</code></td><td>No games left today (429), or more than a whole day allows (413)</td><td>Wait until <code>retryAt</code>, or split the change</td></tr>
+<tr><td><code>423</code></td><td><code>locked</code></td><td>Only the dashboard gives this one</td><td>Open the storage with its key</td></tr>
+<tr><td><code>429</code></td><td><code>too_many_requests</code></td><td>More than 60 requests in a minute</td><td>Wait until <code>retryAt</code></td></tr>
+<tr><td><code>499</code></td><td><code>cancelled</code></td><td>Your program closed the connection</td><td></td></tr>
+<tr><td><code>500</code></td><td><code>internal</code></td><td>A fault in the server</td><td>Try again, then tell the operator</td></tr>
+<tr><td><code>502</code></td><td><code>lichess_failed</code></td><td>Lichess did not answer, refused, or games are missing or were changed</td><td>Read <code>error</code>, try again later</td></tr>
+<tr><td><code>503</code></td><td><code>lichess_busy</code></td><td>Lichess asked the server to slow down</td><td>Wait until <code>retryAt</code></td></tr>
+<tr><td><code>503</code></td><td><code>loading</code></td><td>The storage is still being read from Lichess</td><td>Try again after <code>Retry-After</code></td></tr>
+<tr><td><code>503</code></td><td><code>paused</code></td><td>The operator paused all traffic to Lichess</td><td>Try again later. Storages in memory can be read</td></tr>
+<tr><td><code>503</code></td><td><code>try_again</code></td><td>The storage was closed during the request</td><td>Send it again</td></tr>
+<tr><td><code>504</code></td><td><code>timeout</code></td><td>The request took too long</td><td>Read before you repeat a write: it may have worked</td></tr>
+</tbody></table></div>
+<p>After a lost connection during a write, look at the data before you send the write again.</p>
+</div>
+</section>
+
+<section id="limits">
+<div class="prose">
+<h2>Limits</h2>
+<p>The limits are low on purpose. Lichess is a free service that runs on donations, and this project should never be a burden to it. Working around them, for example with several accounts, gets an account suspended.</p>
+<div class="scroll"><table><thead><tr><th scope="col">Limit</th><th scope="col">Value</th></tr></thead><tbody>
+<tr><td>Requests</td><td>60 a minute for each account</td></tr>
+<tr><td>Chess games</td><td>500 in 24 hours for each account</td></tr>
+<tr><td>Of those, for big files</td><td>400 in 24 hours</td></tr>
+<tr><td>Everyone on this server</td><td>2,000 games in 24 hours</td></tr>
+<tr><td>One file</td><td>1 MiB</td></tr>
+<tr><td>One file without the queue</td><td>16 KiB after compression</td></tr>
+<tr><td>One database</td><td>2 MiB</td></tr>
+<tr><td>One SQL commit</td><td>32 KiB of changes after compression</td></tr>
+<tr><td>One SQL request</td><td>1 MiB of JSON, 256 KiB of SQL, 5 seconds</td></tr>
+<tr><td>One SQL reply</td><td>1,000 rows or 1 MiB for the whole reply</td></tr>
+<tr><td>One account</td><td>5 MiB in 5 storages</td></tr>
+</tbody></table></div>
+<p>One game holds about 100 bytes. The days are counted over the last 24 hours, not from midnight. Reading takes no games. The operator of a server can set other values; your Account page shows the ones that apply.</p>
+</div>
+</section>
+
+<section id="sdks">
+<div class="prose">
+<h2>Client files</h2>
+<p>Each client is one file without dependencies. They send the key, convert bytes, never follow a redirect with your key, and turn error replies into errors with <code>status</code>, <code>code</code> and a time to retry.</p>
+<div class="scroll"><table><thead><tr><th scope="col">Language</th><th scope="col">Get it</th><th scope="col">Needs</th></tr></thead><tbody>
+<tr><td>JavaScript</td><td>Copy <a href="https://github.com/SayanNnd/Chess-DB/blob/main/sdk/js/chessdb.mjs">chessdb.mjs</a> into your project</td><td>Node 22 or later</td></tr>
+<tr><td>Python</td><td>Copy <a href="https://github.com/SayanNnd/Chess-DB/blob/main/sdk/python/chessdb.py">chessdb.py</a> into your project</td><td>Python 3.9 or later</td></tr>
+<tr><td>Go</td><td><code>go get github.com/SayanNnd/Chess-DB/sdk/go</code></td><td>The Go version in <code>go.mod</code></td></tr>
+</tbody></table></div>
+<div class="scroll"><table><thead><tr><th scope="col">Task</th><th scope="col">JavaScript</th><th scope="col">Python</th><th scope="col">Go</th></tr></thead><tbody>
+<tr><td>Run SQL</td><td><code>sql</code></td><td><code>sql</code></td><td><code>SQL</code></td></tr>
+<tr><td>List files</td><td><code>files</code></td><td><code>files</code></td><td><code>Files</code></td></tr>
+<tr><td>Store a file</td><td><code>put</code></td><td><code>put</code></td><td><code>Put</code></td></tr>
+<tr><td>Store a big file</td><td><code>put</code> with <code>queue</code></td><td><code>put</code> with <code>queue</code></td><td><code>PutQueued</code></td></tr>
+<tr><td>Read a file</td><td><code>get</code></td><td><code>get</code></td><td><code>Get</code></td></tr>
+<tr><td>Delete a file</td><td><code>delete</code></td><td><code>delete</code></td><td><code>Delete</code></td></tr>
+</tbody></table></div>
+<p>For batches, time travel, the list of tables and exports, send the HTTP request yourself, as the examples on this page do.</p>
+</div>
+</section>
+
+<section id="example">
+<div class="prose">
+<h2>A full example</h2>
+<p>A small program that keeps a list of played games. It makes its table if it is missing, saves a result with a parameterised insert, stores the game itself as a file, and prints a score table.</p>
+<p>If there are no games left today, it says when to come back instead of failing.</p>
+<p>Save it next to the client file, set <code>CHESSDB_API_KEY</code> and run it.</p>
+</div>
+<div class="samples">
+<div class="examples" data-label="results" data-program>
+<pre data-lang="bash" data-name="curl">#!/usr/bin/env bash
+set -euo pipefail
+api="http://127.0.0.1:8347/api/v1"
+auth="Authorization: Bearer $CHESSDB_API_KEY"
+
+curl -sS --fail-with-body "$api/sql" -H "$auth" -d '{"statements": [
+  {"sql": "CREATE TABLE IF NOT EXISTS results (white TEXT, black TEXT, result TEXT, file TEXT)"},
+  {"sql": "INSERT INTO results VALUES (?, ?, ?, ?)", "params": ["Ada", "Max", "1-0", "games/ada-max.pgn"]}
+]}'
+
+printf '1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0' |
+  curl -sS --fail-with-body "$api/files/games/ada-max.pgn" -H "$auth" \
+    -H "Content-Type: text/plain" -T -
+
+curl -sS --fail-with-body "$api/sql" -H "$auth" -d '{
+  "sql": "SELECT white, count(*) AS wins FROM results WHERE result = ? GROUP BY white ORDER BY wins DESC",
+  "params": ["1-0"]
+}'</pre>
+<pre data-lang="javascript" data-name="JavaScript">import { ChessDBError, Client } from './chessdb.mjs';
+
+const db = new Client('http://127.0.0.1:8347', process.env.CHESSDB_API_KEY);
+
+async function save(white, black, result, pgn) {
+  const file = `games/${white}-${black}.pgn`.toLowerCase();
+  await db.put(file, pgn, 'text/plain');
+  await db.sql('INSERT INTO results VALUES (?, ?, ?, ?)', [white, black, result, file]);
+}
+
+try {
+  await db.sql('CREATE TABLE IF NOT EXISTS results (white TEXT, black TEXT, result TEXT, file TEXT)');
+  await save('Ada', 'Max', '1-0', '1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0');
+
+  const { results: [wins] } = await db.sql(
+    'SELECT white, count(*) FROM results WHERE result = ? GROUP BY white ORDER BY 2 DESC', ['1-0']);
+  for (const [player, count] of wins.rows) console.log(`${player}: ${count}`);
+} catch (err) {
+  if (!(err instanceof ChessDBError) || err.code !== 'daily_limit') throw err;
+  console.log(`No games left today. Try again after ${err.retryAt?.toLocaleString()}.`);
+}</pre>
+<pre data-lang="python" data-name="Python">import os
+from chessdb import ChessDBError, Client
+
+db = Client("http://127.0.0.1:8347", os.environ["CHESSDB_API_KEY"])
+
+
+def save(white, black, result, pgn):
+    file = f"games/{white}-{black}.pgn".lower()
+    db.put(file, pgn.encode(), "text/plain")
+    db.sql("INSERT INTO results VALUES (?, ?, ?, ?)", [white, black, result, file])
+
+
+try:
+    db.sql("CREATE TABLE IF NOT EXISTS results (white TEXT, black TEXT, result TEXT, file TEXT)")
+    save("Ada", "Max", "1-0", "1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0")
+
+    reply = db.sql(
+        "SELECT white, count(*) FROM results WHERE result = ? GROUP BY white ORDER BY 2 DESC", ["1-0"])
+    for player, count in reply["results"][0]["rows"]:
+        print(f"{player}: {count}")
+except ChessDBError as err:
+    if err.code != "daily_limit":
+        raise
+    print(f"No games left today. Try again after {err.retry_at}.")</pre>
+<pre data-lang="go" data-name="Go">package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+
+	chessdb "github.com/SayanNnd/Chess-DB/sdk/go"
+)
+
+func main() {
+	db := chessdb.New("http://127.0.0.1:8347", os.Getenv("CHESSDB_API_KEY"))
+	err := run(context.Background(), db)
+	var failed *chessdb.Error
+	if errors.As(err, &amp;failed) &amp;&amp; failed.Code == "daily_limit" {
+		log.Fatalf("No games left today. Try again after %v.", failed.RetryAt)
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(ctx context.Context, db *chessdb.Client) error {
+	if _, err := db.SQL(ctx, `CREATE TABLE IF NOT EXISTS results (white TEXT, black TEXT, result TEXT, file TEXT)`); err != nil {
+		return err
+	}
+	if err := save(ctx, db, "Ada", "Max", "1-0", "1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0"); err != nil {
+		return err
+	}
+	reply, err := db.SQL(ctx, `SELECT white, count(*) FROM results WHERE result = ? GROUP BY white ORDER BY 2 DESC`, "1-0")
+	if err != nil {
+		return err
+	}
+	for _, row := range reply.Results[0].Rows {
+		fmt.Printf("%v: %v\n", row[0], row[1])
+	}
+	return nil
+}
+
+func save(ctx context.Context, db *chessdb.Client, white, black, result, pgn string) error {
+	file := strings.ToLower(fmt.Sprintf("games/%s-%s.pgn", white, black))
+	if err := db.Put(ctx, file, "text/plain", []byte(pgn)); err != nil {
+		return err
+	}
+	_, err := db.SQL(ctx, `INSERT INTO results VALUES (?, ?, ?, ?)`, white, black, result, file)
+	return err
+}</pre>
+</div>
+</div>
+</section>
+
+<footer class="muted"><p>Chess-DB is an experiment and has nothing to do with Lichess, which neither knows nor endorses it. <a href="https://github.com/SayanNnd/Chess-DB">Source code</a></p></footer>
+</main>
+</div>
+<div id="toasts" popover="manual"></div>
+</body>
+</html>

@@ -1,5 +1,5 @@
 // An example: a note in the database and one as a file. Create an API key on
-// the API page of an open storage, and set CHESSDB_API_KEY to it.
+// the Connect page of a storage, and set CHESSDB_API_KEY to it.
 import { Client } from '../../sdk/js/chessdb.mjs';
 
 const db = new Client(process.env.CHESSDB_URL ?? 'http://127.0.0.1:8347', process.env.CHESSDB_API_KEY);

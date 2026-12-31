@@ -1,2 +1,4 @@
+# The same bytes on every system: the pages are embedded and the tests read them.
+* text=auto eol=lf
 *.pgn -text
 deploy/* text eol=lf

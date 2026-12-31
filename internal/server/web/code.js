@@ -32,16 +32,18 @@ export function highlight(text, language) {
   return out;
 }
 
-// codeBlock shows [[language, name, text], ...] with a tab for each.
-export function codeBlock(label, examples) {
+// codeBlock shows [[language, name, text], ...] with a tab for each. onpick hears
+// which one the reader chose.
+export function codeBlock(label, examples, first = examples[0][1], onpick) {
   const pre = h('pre', { tabindex: 0, 'aria-label': label });
   let current;
   const show = name => {
+    if (current && name !== current[1]) onpick?.(name);
     current = examples.find(e => e[1] === name);
     pre.replaceChildren(...highlight(current[2], current[0]));
     pre.scrollLeft = 0;
   };
-  const head = examples.length > 1 ? tabs(label, examples.map(e => [e[1], e[1]]), examples[0][1], show) : h('span', { class: 'label' }, label);
+  const head = examples.length > 1 ? tabs(label, examples.map(e => [e[1], e[1]]), first, show) : h('span', { class: 'label' }, label);
   if (examples.length === 1) show(examples[0][1]);
   return h('div', { class: 'code' }, h('header', {}, head, copyButton(() => current[2])), pre);
 }
