@@ -105,7 +105,7 @@ func (s *Store) enqueue(ctx context.Context, a account, st *storage, f file, blo
 		return err
 	}
 	defer release()
-	if waiting, err := s.jobs(ctx, `account = ?`, a.ID); err != nil {
+	if waiting, err := s.jobs(ctx, `account = $1`, a.ID); err != nil {
 		return err
 	} else if len(waiting) > 0 {
 		return &Error{Status: http.StatusConflict, Message: "another big file is still being sent. One at a time"}
@@ -129,7 +129,7 @@ func (s *Store) enqueue(ctx context.Context, a account, st *storage, f file, blo
 		staged = append(staged, data...)
 	}
 	// The row comes first, so that a crash never leaves a staged file nobody knows.
-	if _, err = s.db.ExecContext(ctx, `INSERT INTO jobs (id, account, storage, meta, size, parts, games, paused, problem, created) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+	if _, err = s.db.ExecContext(ctx, `INSERT INTO jobs (id, account, storage, meta, size, parts, games, paused, problem, created) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9)`,
 		f.id, a.ID, st.id, sealed.Bytes(), f.Size, index, countGames(blocks), "the upload was interrupted. Cancel it and send the file again", s.now().Unix()); err != nil {
 		return err
 	}
@@ -137,13 +137,13 @@ func (s *Store) enqueue(ctx context.Context, a account, st *storage, f file, blo
 	if err = s.staging.put(ctx, f.id, staged); err != nil {
 		// Whether anything was stored is not known, so try to remove it.
 		if removed := s.staging.remove(ctx, f.id); removed == nil {
-			_, removed = s.db.ExecContext(ctx, `DELETE FROM jobs WHERE id = ?`, f.id)
+			_, removed = s.db.ExecContext(ctx, `DELETE FROM jobs WHERE id = $1`, f.id)
 			err = errors.Join(err, removed)
 		}
 		log.Printf("stage a file: %v", err)
 		return &Error{Status: http.StatusBadGateway, Message: "the server could not keep this file for sending. Nothing was stored, try again later"}
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE jobs SET paused = 0, problem = '' WHERE id = ?`, f.id); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE jobs SET paused = 0, problem = '' WHERE id = $1`, f.id); err != nil {
 		return err
 	}
 	s.note(ctx, a.ID, st.id, "Big file queued, %d bytes in %d games", f.Size, countGames(blocks))
@@ -185,7 +185,7 @@ func (s *Store) staged(ctx context.Context, j job, key []byte) ([]byte, error) {
 var errStaged = &Error{Status: http.StatusInternalServerError, Message: "the waiting copy of this file is damaged. Cancel it and upload the file again"}
 
 func (s *Store) findJob(ctx context.Context, a account, id string) (job, error) {
-	list, err := s.jobs(ctx, `account = ? AND id = ?`, a.ID, id)
+	list, err := s.jobs(ctx, `account = $1 AND id = $2`, a.ID, id)
 	if err != nil {
 		return job{}, err
 	}
@@ -201,7 +201,7 @@ func (s *Store) pauseJob(ctx context.Context, a account, id string, on bool) err
 			return err
 		}
 	}
-	r, err := s.db.ExecContext(ctx, `UPDATE jobs SET paused = ?, problem = '' WHERE account = ? AND id = ?`, on, a.ID, id)
+	r, err := s.db.ExecContext(ctx, `UPDATE jobs SET paused = $1, problem = '' WHERE account = $2 AND id = $3`, flagInt(on), a.ID, id)
 	if err != nil {
 		return err
 	}
@@ -231,11 +231,11 @@ func (s *Store) cancelJob(ctx context.Context, a account, id string) error {
 	}
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		for part := range j.parts() {
-			if _, err := tx.Exec(`UPDATE blocks SET state = ? WHERE id = ?`, stateGarbage, blockID(j.storage, j.id, part)); err != nil {
+			if _, err := tx.Exec(`UPDATE blocks SET state = $1 WHERE id = $2`, stateGarbage, blockID(j.storage, j.id, part)); err != nil {
 				return err
 			}
 		}
-		_, err := tx.Exec(`DELETE FROM jobs WHERE id = ?`, j.id)
+		_, err := tx.Exec(`DELETE FROM jobs WHERE id = $1`, j.id)
 		return err
 	})
 	if err == nil {
@@ -247,7 +247,7 @@ func (s *Store) cancelJob(ctx context.Context, a account, id string) error {
 
 func (s *Store) jobInfo(ctx context.Context, a account, j job) (jobInfo, error) {
 	info := jobInfo{ID: j.id, Storage: j.storage, Size: j.size, Games: j.games, Problem: j.problem, State: "sending", Started: time.Unix(j.created, 0).UTC()}
-	err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(games), 0) FROM blocks WHERE account = ? AND storage = ? AND kind = 'file' AND seq = 0 AND state = ?`,
+	err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(games), 0) FROM blocks WHERE account = $1 AND storage = $2 AND kind = 'file' AND seq = 0 AND state = $3`,
 		a.ID, j.storage, stateLive).Scan(&info.Sent)
 	if err != nil {
 		return info, err
@@ -305,7 +305,13 @@ func (s *Store) Work(ctx context.Context) {
 // round gives every account with work one turn, and reports whether anything was done.
 func (s *Store) round(ctx context.Context) (worked bool) {
 	cutoff := s.now().Add(-30 * day).Unix() // the dashboard shows the last weeks
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM usage WHERE at < ?1; DELETE FROM activity WHERE at < ?1`, cutoff); err != nil {
+	if err := s.tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM usage WHERE at < $1`, cutoff); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM activity WHERE at < $1`, cutoff)
+		return err
+	}); err != nil {
 		log.Printf("tidy the index: %v", err)
 		return false
 	}
@@ -315,7 +321,7 @@ func (s *Store) round(ctx context.Context) (worked bool) {
 		log.Printf("save API use: %v", err)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM accounts WHERE token IS NOT NULL AND
-		(id IN (SELECT account FROM jobs WHERE NOT paused) OR id IN (SELECT account FROM blocks WHERE state = ?)) ORDER BY id`, stateGarbage)
+		(id IN (SELECT account FROM jobs WHERE paused = 0) OR id IN (SELECT account FROM blocks WHERE state = $1)) ORDER BY id`, stateGarbage)
 	if err != nil {
 		log.Printf("look for work: %v", err)
 		return false
@@ -368,7 +374,7 @@ func (s *Store) stepFailed(ctx context.Context, account string, again retry, err
 			if e != nil {
 				message = e.Message
 			}
-			if _, err := s.db.ExecContext(ctx, `UPDATE jobs SET paused = 1, problem = ? WHERE account = ? AND NOT paused`, message, account); err != nil {
+			if _, err := s.db.ExecContext(ctx, `UPDATE jobs SET paused = 1, problem = $1 WHERE account = $2 AND paused = 0`, message, account); err != nil {
 				log.Printf("pause a job: %v", err)
 			}
 			again.failures = 0
@@ -386,7 +392,7 @@ func (s *Store) step(ctx context.Context, id string) (worked bool, err error) {
 		return false, err
 	}
 	if !a.Suspended {
-		jobs, err := s.jobs(ctx, `account = ? AND NOT paused`, id)
+		jobs, err := s.jobs(ctx, `account = $1 AND paused = 0`, id)
 		if err != nil {
 			return false, err
 		}
@@ -404,7 +410,7 @@ func (s *Store) step(ctx context.Context, id string) (worked bool, err error) {
 	var waits error
 	if !a.Suspended {
 		// Read again: a cancel may have come first.
-		jobs, err := s.jobs(ctx, `account = ? AND NOT paused AND checked * ? < length(parts)`, id, partIndex)
+		jobs, err := s.jobs(ctx, `account = $1 AND paused = 0 AND checked * $2 < length(parts)`, id, partIndex)
 		if err != nil {
 			return false, err
 		}
@@ -418,7 +424,7 @@ func (s *Store) step(ctx context.Context, id string) (worked bool, err error) {
 		}
 	}
 	var garbage bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM blocks WHERE account = ? AND state = ?)`, id, stateGarbage).Scan(&garbage); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM blocks WHERE account = $1 AND state = $2)`, id, stateGarbage).Scan(&garbage); err != nil {
 		return false, err
 	}
 	if garbage {
@@ -438,17 +444,17 @@ func (s *Store) sendPart(ctx context.Context, a account, j job) error {
 	offset, length, sum := j.part(n)
 	done := func() error {
 		return s.tx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.Exec(`UPDATE blocks SET state = ? WHERE id = ?`, stateLive, id); err != nil {
+			if _, err := tx.Exec(`UPDATE blocks SET state = $1 WHERE id = $2`, stateLive, id); err != nil {
 				return err
 			}
-			_, err := tx.Exec(`UPDATE jobs SET `+column+` = ?, problem = '' WHERE id = ?`, n+1, j.id)
+			_, err := tx.Exec(`UPDATE jobs SET `+column+` = $1, problem = '' WHERE id = $2`, n+1, j.id)
 			return err
 		})
 	}
 	// A block in the index may already be on Lichess: this is the second
 	// reading, or the server stopped between sending and noting it.
 	var study string
-	err := s.db.QueryRowContext(ctx, `SELECT study FROM blocks WHERE id = ?`, id).Scan(&study)
+	err := s.db.QueryRowContext(ctx, `SELECT study FROM blocks WHERE id = $1`, id).Scan(&study)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -461,10 +467,10 @@ func (s *Store) sendPart(ctx context.Context, a account, j job) error {
 			return err
 		}
 		// Not there, or not whole. Remove what is, and send it again.
-		if _, err := s.db.ExecContext(ctx, `UPDATE blocks SET state = ? WHERE id = ?`, stateGarbage, id); err != nil {
+		if _, err := s.db.ExecContext(ctx, `UPDATE blocks SET state = $1 WHERE id = $2`, stateGarbage, id); err != nil {
 			return err
 		}
-		if err := s.clean(ctx, a, `id = ?`, 0, id); err != nil {
+		if err := s.clean(ctx, a, `id = $3`, 0, id); err != nil {
 			return err
 		}
 	}
@@ -516,7 +522,7 @@ func (s *Store) finish(ctx context.Context, a account, j job) (bool, error) {
 	}
 	for n := range j.parts() {
 		var study string
-		if err := s.db.QueryRowContext(ctx, `SELECT study FROM blocks WHERE id = ? AND state = ?`, blockID(j.storage, j.id, n), stateLive).Scan(&study); err != nil {
+		if err := s.db.QueryRowContext(ctx, `SELECT study FROM blocks WHERE id = $1 AND state = $2`, blockID(j.storage, j.id, n), stateLive).Scan(&study); err != nil {
 			return false, fmt.Errorf("find block %d: %w", n, err)
 		}
 		f.studies = append(f.studies, study)
@@ -524,7 +530,7 @@ func (s *Store) finish(ctx context.Context, a account, j job) (bool, error) {
 	old := st.state.Load().file(f.Name)
 	cancelled := errors.New("cancelled")
 	err = s.commitFile(ctx, a, st, f, old, func(tx *sql.Tx, _ uint32) error {
-		r, err := tx.Exec(`DELETE FROM jobs WHERE id = ?`, j.id)
+		r, err := tx.Exec(`DELETE FROM jobs WHERE id = $1`, j.id)
 		if err != nil {
 			return err
 		}

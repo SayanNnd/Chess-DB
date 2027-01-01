@@ -70,7 +70,7 @@ func (s *Store) listFiles(ctx context.Context, a account, id, prefix string) ([]
 	for i, f := range list {
 		at[f.Name] = i
 	}
-	jobs, err := s.jobs(ctx, `account = ? AND storage = ?`, a.ID, id)
+	jobs, err := s.jobs(ctx, `account = $1 AND storage = $2`, a.ID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +96,7 @@ func (s *Store) listFiles(ctx context.Context, a account, id, prefix string) ([]
 }
 
 func (s *Store) gamesByBlock(ctx context.Context, a account, id string) (map[string]int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, games FROM blocks WHERE account = ? AND storage = ? AND kind = 'file'`, a.ID, id)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, games FROM blocks WHERE account = $1 AND storage = $2 AND kind = 'file'`, a.ID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +124,7 @@ func (s *Store) readFile(ctx context.Context, a account, id, name string) (f fil
 		data, err := s.fileData(ctx, a, st, *f)
 		return *f, data, false, err
 	}
-	jobs, err := s.jobs(ctx, `account = ? AND storage = ?`, a.ID, id)
+	jobs, err := s.jobs(ctx, `account = $1 AND storage = $2`, a.ID, id)
 	if err != nil {
 		return f, nil, false, err
 	}
@@ -301,7 +301,7 @@ func (s *Store) putFile(ctx context.Context, a account, id, name, contentType st
 	if old != nil {
 		grow -= int64(old.Size)
 	}
-	jobs, err := s.jobs(ctx, `account = ?`, a.ID)
+	jobs, err := s.jobs(ctx, `account = $1`, a.ID)
 	if err != nil {
 		return u, err
 	}
@@ -378,7 +378,7 @@ func (s *Store) putDirect(ctx context.Context, a account, st *storage, f file, o
 func (s *Store) commitFile(ctx context.Context, a account, st *storage, f file, old *file, more extra) error {
 	_, err := s.commit(ctx, a, st, kindFile, fileBody(f), func(tx *sql.Tx, seq uint32) error {
 		for part := range f.studies {
-			if _, err := tx.Exec(`UPDATE blocks SET state = ?, seq = ? WHERE id = ?`, stateLive, seq, blockID(st.id, f.id, part)); err != nil {
+			if _, err := tx.Exec(`UPDATE blocks SET state = $1, seq = $2 WHERE id = $3`, stateLive, seq, blockID(st.id, f.id, part)); err != nil {
 				return err
 			}
 		}
@@ -399,7 +399,7 @@ func discardFile(tx *sql.Tx, storage string, f *file) error {
 		return nil
 	}
 	for part := range f.studies {
-		if _, err := tx.Exec(`UPDATE blocks SET state = ? WHERE id = ?`, stateGarbage, blockID(storage, f.id, part)); err != nil {
+		if _, err := tx.Exec(`UPDATE blocks SET state = $1 WHERE id = $2`, stateGarbage, blockID(storage, f.id, part)); err != nil {
 			return err
 		}
 	}
@@ -424,7 +424,7 @@ func (s *Store) deleteFile(ctx context.Context, a account, id, name string) erro
 	}
 	old := st.state.Load().file(name)
 	if old == nil {
-		jobs, err := s.jobs(ctx, `account = ? AND storage = ?`, a.ID, id)
+		jobs, err := s.jobs(ctx, `account = $1 AND storage = $2`, a.ID, id)
 		if err != nil {
 			return err
 		}
@@ -466,7 +466,7 @@ func (s *Store) blocks(ctx context.Context, a account, id string) ([]blockInfo, 
 	}
 	history := st.state.Load().history
 	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, games, seq, study FROM blocks
-		WHERE account = ? AND storage = ? AND state = ? ORDER BY seq = 0 DESC, seq DESC, rowid`, a.ID, id, stateLive)
+		WHERE account = $1 AND storage = $2 AND state = $3 ORDER BY seq = 0 DESC, seq DESC, rowid`, a.ID, id, stateLive)
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +495,7 @@ func (s *Store) games(ctx context.Context, a account, id, block string) ([]codec
 		return nil, err
 	}
 	var study string
-	err = s.db.QueryRowContext(ctx, `SELECT study FROM blocks WHERE account = ? AND storage = ? AND id = ? AND state = ?`, a.ID, id, block, stateLive).Scan(&study)
+	err = s.db.QueryRowContext(ctx, `SELECT study FROM blocks WHERE account = $1 AND storage = $2 AND id = $3 AND state = $4`, a.ID, id, block, stateLive).Scan(&study)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errNotFound
 	}

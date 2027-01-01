@@ -68,7 +68,7 @@ func (s *Store) revokeAPIKey(ctx context.Context, a account, id string) error {
 }
 
 func (s *Store) saveAPIKey(ctx context.Context, a account, id, note string, lookup, box []byte) error {
-	r, err := s.db.ExecContext(ctx, `UPDATE storages SET api_hash = ?, api_box = ? WHERE account = ? AND id = ?`, lookup, box, a.ID, id)
+	r, err := s.db.ExecContext(ctx, `UPDATE storages SET api_hash = $1, api_box = $2 WHERE account = $3 AND id = $4`, lookup, box, a.ID, id)
 	if err != nil {
 		return err
 	}
@@ -92,7 +92,7 @@ func (s *Store) forgetPrograms(account, id string) {
 // storage key.
 func (s *Store) apiKey(ctx context.Context, key string) (a account, id string, box []byte, err error) {
 	// Keys from before api_box are found by their plain hash.
-	err = s.db.QueryRowContext(ctx, `SELECT account, id, api_box FROM storages WHERE api_hash IN (?, ?)`, apiSecret(key, "lookup"), hash(key)).Scan(&a.ID, &id, &box)
+	err = s.db.QueryRowContext(ctx, `SELECT account, id, api_box FROM storages WHERE api_hash IN ($1, $2)`, apiSecret(key, "lookup"), hash(key)).Scan(&a.ID, &id, &box)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && !s.invited(a.ID) {
 		return a, "", nil, errAPIKey
 	}
@@ -191,7 +191,7 @@ func (s *Store) loadAPI(ctx context.Context, a account, id, key string, box []by
 	// The key may have been revoked, or the account disconnected, while this ran.
 	var now []byte
 	err = s.db.QueryRowContext(ctx, `SELECT s.api_box FROM storages s JOIN accounts a ON a.id = s.account
-		WHERE s.account = ? AND s.id = ? AND a.token IS NOT NULL`, a.ID, id).Scan(&now)
+		WHERE s.account = $1 AND s.id = $2 AND a.token IS NOT NULL`, a.ID, id).Scan(&now)
 	if err != nil || !bytes.Equal(now, box) {
 		s.forgetPrograms(a.ID, id)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -212,6 +212,6 @@ func (s *Store) sealOldKey(ctx context.Context, a account, id, key string) ([]by
 		return nil, errOldKey
 	}
 	box := wrap(st, key)
-	_, err = s.db.ExecContext(ctx, `UPDATE storages SET api_box = ? WHERE account = ? AND id = ? AND api_hash = ? AND api_box IS NULL`, box, a.ID, id, hash(key))
+	_, err = s.db.ExecContext(ctx, `UPDATE storages SET api_box = $1 WHERE account = $2 AND id = $3 AND api_hash = $4 AND api_box IS NULL`, box, a.ID, id, hash(key))
 	return box, err
 }

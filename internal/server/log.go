@@ -408,8 +408,8 @@ func (s *Store) place(ctx context.Context, a account, storage, kind string, b bl
 	n := len(b.games)
 	for {
 		created := 0
-		err := s.db.QueryRowContext(ctx, `SELECT id FROM studies WHERE account = ? AND kind = ? AND chapters + ? <= ?
-			AND (storage = ? OR storage IS NULL) ORDER BY storage IS NULL, chapters DESC LIMIT 1`,
+		err := s.db.QueryRowContext(ctx, `SELECT id FROM studies WHERE account = $1 AND kind = $2 AND chapters + $3 <= $4
+			AND (storage = $5 OR storage IS NULL) ORDER BY storage IS NULL, chapters DESC LIMIT 1`,
 			a.ID, kind, n, studyChapters, storage).Scan(&study)
 		if errors.Is(err, sql.ErrNoRows) {
 			u, err := s.usage(ctx, a.ID)
@@ -417,7 +417,7 @@ func (s *Store) place(ctx context.Context, a account, storage, kind string, b bl
 				return "", err
 			}
 			if u.Studies >= maxNewStudies {
-				at, err := s.freeAt(ctx, 1, `account = ? AND studies > 0`, a.ID)
+				at, err := s.freeAt(ctx, 1, `account = $2 AND studies > 0`, a.ID)
 				return "", errors.Join(err, &Error{Status: http.StatusTooManyRequests, Code: "daily_limit", RetryAt: at, Message: "Lichess allows no more new studies for this account today. Try again tomorrow"})
 			}
 			name := logStudies
@@ -428,20 +428,23 @@ func (s *Store) place(ctx context.Context, a account, storage, kind string, b bl
 				return "", err
 			}
 			created = 1
-			if _, err := s.db.ExecContext(ctx, `INSERT INTO studies VALUES (?, ?, ?, ?, 1)`, study, a.ID, storage, kind); err != nil {
+			if _, err := s.db.ExecContext(ctx, `INSERT INTO studies VALUES ($1, $2, $3, $4, 1)`, study, a.ID, storage, kind); err != nil {
 				return "", err
 			}
 		} else if err != nil {
 			return "", err
 		}
 		if err := s.tx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.Exec(`INSERT INTO usage VALUES (?, ?, ?, ?, ?)`, a.ID, s.now().Unix(), n, created, big); err != nil {
+			if _, err := tx.Exec(`INSERT INTO usage VALUES ($1, $2, $3, $4, $5)`, a.ID, s.now().Unix(), n, created, flagInt(big)); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(`UPDATE studies SET storage = ?, chapters = chapters + ? WHERE id = ?`, storage, n, study); err != nil {
+			if _, err := tx.Exec(`UPDATE studies SET storage = $1, chapters = chapters + $2 WHERE id = $3`, storage, n, study); err != nil {
 				return err
 			}
-			_, err := tx.Exec(`INSERT OR REPLACE INTO blocks VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, b.id, a.ID, storage, study, kind, n, seq, statePending)
+			_, err := tx.Exec(`INSERT INTO blocks (id, account, storage, study, kind, games, seq, state)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+				ON CONFLICT (id) DO UPDATE SET account = excluded.account, storage = excluded.storage,
+				study = excluded.study, kind = excluded.kind, games = excluded.games, seq = excluded.seq, state = excluded.state`, b.id, a.ID, storage, study, kind, n, seq, statePending)
 			return err
 		}); err != nil {
 			return "", err
@@ -449,7 +452,7 @@ func (s *Store) place(ctx context.Context, a account, storage, kind string, b bl
 		err = s.lichess.importGames(ctx, a.Token, study, b.games)
 		if errors.Is(err, errGone) {
 			// The user deleted this study.
-			if _, err := s.db.ExecContext(ctx, `DELETE FROM studies WHERE id = ?`, study); err != nil {
+			if _, err := s.db.ExecContext(ctx, `DELETE FROM studies WHERE id = $1`, study); err != nil {
 				return "", err
 			}
 			continue
@@ -498,7 +501,7 @@ func (s *Store) fetch(ctx context.Context, a account, study, id string) (codec.P
 func (s *Store) clean(ctx context.Context, a account, where string, limit int, args ...any) error {
 	for {
 		var study string
-		err := s.db.QueryRowContext(ctx, `SELECT study FROM blocks WHERE account = ? AND state = ? AND `+where+` LIMIT 1`,
+		err := s.db.QueryRowContext(ctx, `SELECT study FROM blocks WHERE account = $1 AND state = $2 AND `+where+` LIMIT 1`,
 			append([]any{a.ID, stateGarbage}, args...)...).Scan(&study)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -507,7 +510,7 @@ func (s *Store) clean(ctx context.Context, a account, where string, limit int, a
 			return err
 		}
 		garbage := map[string]bool{}
-		rows, err := s.db.QueryContext(ctx, `SELECT id FROM blocks WHERE study = ? AND state = ?`, study, stateGarbage)
+		rows, err := s.db.QueryContext(ctx, `SELECT id FROM blocks WHERE study = $1 AND state = $2`, study, stateGarbage)
 		if err != nil {
 			return err
 		}
@@ -541,15 +544,15 @@ func (s *Store) clean(ctx context.Context, a account, where string, limit int, a
 			}
 		}
 		if err := s.tx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.Exec(`DELETE FROM blocks WHERE study = ? AND state = ?`, study, stateGarbage); err != nil {
+			if _, err := tx.Exec(`DELETE FROM blocks WHERE study = $1 AND state = $2`, study, stateGarbage); err != nil {
 				return err
 			}
 			if gone {
-				_, err := tx.Exec(`DELETE FROM studies WHERE id = ?`, study)
+				_, err := tx.Exec(`DELETE FROM studies WHERE id = $1`, study)
 				return err
 			}
 			// A study without our games is free for any storage. Lichess keeps one empty chapter.
-			_, err := tx.Exec(`UPDATE studies SET chapters = ?, storage = iif(EXISTS (SELECT 1 FROM blocks WHERE study = studies.id), storage, NULL) WHERE id = ?`,
+			_, err := tx.Exec(`UPDATE studies SET chapters = $1, storage = CASE WHEN EXISTS (SELECT 1 FROM blocks WHERE study = studies.id) THEN storage ELSE NULL END WHERE id = $2`,
 				max(1, left), study)
 			return err
 		}); err != nil {
@@ -608,7 +611,7 @@ func (s *Store) commit(ctx context.Context, a account, st *storage, kind byte, b
 		return c, err
 	}
 	// Leftovers of a failed write would look like a second commit with this number.
-	if err := s.clean(ctx, a, `storage = ? AND kind = 'log'`, 0, st.id); err != nil {
+	if err := s.clean(ctx, a, `storage = $3 AND kind = 'log'`, 0, st.id); err != nil {
 		return c, err
 	}
 	defer func() {
@@ -623,7 +626,7 @@ func (s *Store) commit(ctx context.Context, a account, st *storage, kind byte, b
 	}
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		for _, b := range blocks {
-			if _, err := tx.Exec(`UPDATE blocks SET state = ? WHERE id = ?`, stateLive, b.id); err != nil {
+			if _, err := tx.Exec(`UPDATE blocks SET state = $1 WHERE id = $2`, stateLive, b.id); err != nil {
 				return err
 			}
 		}
@@ -647,13 +650,13 @@ func (s *Store) discard(ctx context.Context, a account, blocks []block) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute) // also when the write ran out of time
 	defer cancel()
 	for _, b := range blocks {
-		if _, err := s.db.ExecContext(ctx, `UPDATE blocks SET state = ? WHERE id = ?`, stateGarbage, b.id); err != nil {
+		if _, err := s.db.ExecContext(ctx, `UPDATE blocks SET state = $1 WHERE id = $2`, stateGarbage, b.id); err != nil {
 			log.Printf("discard a failed write: %v", err)
 			return
 		}
 	}
 	for _, b := range blocks {
-		if err := s.clean(ctx, a, `id = ?`, 0, b.id); err != nil {
+		if err := s.clean(ctx, a, `id = $3`, 0, b.id); err != nil {
 			log.Printf("clean up a failed write: %v", err)
 			s.wake()
 			return
@@ -665,7 +668,7 @@ func saveStorage(tx *sql.Tx, account, id string, st *state) error {
 	seq, head := st.head()
 	db, logged, files := st.sizes()
 	_, err := tx.Exec(`INSERT INTO storages (account, id, name, created, seq, head, db_bytes, log_bytes, file_bytes, files)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account, id) DO UPDATE SET name = excluded.name, seq = excluded.seq, head = excluded.head,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (account, id) DO UPDATE SET name = excluded.name, seq = excluded.seq, head = excluded.head,
 		db_bytes = excluded.db_bytes, log_bytes = excluded.log_bytes, file_bytes = excluded.file_bytes, files = excluded.files`,
 		account, id, st.name, st.created.Unix(), seq, head[:], db, logged, files, len(st.files))
 	return err
@@ -699,7 +702,7 @@ type partial struct {
 func (s *Store) load(ctx context.Context, a account, id string, key []byte) (st *state, warning string, err error) {
 	var seq uint32
 	var head []byte
-	err = s.db.QueryRowContext(ctx, `SELECT seq, head FROM storages WHERE account = ? AND id = ?`, a.ID, id).Scan(&seq, &head)
+	err = s.db.QueryRowContext(ctx, `SELECT seq, head FROM storages WHERE account = $1 AND id = $2`, a.ID, id).Scan(&seq, &head)
 	known := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, "", err
@@ -710,7 +713,7 @@ func (s *Store) load(ctx context.Context, a account, id string, key []byte) (st 
 		return nil, "", err
 	}
 	owner := map[string]string{} // of the studies in the index
-	rows, err := s.db.QueryContext(ctx, `SELECT id, coalesce(storage, '-') FROM studies WHERE account = ? AND kind = 'log'`, a.ID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, coalesce(storage, '-') FROM studies WHERE account = $1 AND kind = 'log'`, a.ID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -729,7 +732,7 @@ func (s *Store) load(ctx context.Context, a account, id string, key []byte) (st 
 		return nil, "", err
 	}
 	garbage := map[string]bool{}
-	marked, err := s.db.QueryContext(ctx, `SELECT id FROM blocks WHERE account = ? AND storage = ? AND state <> ?`, a.ID, id, stateLive)
+	marked, err := s.db.QueryContext(ctx, `SELECT id FROM blocks WHERE account = $1 AND storage = $2 AND state <> $3`, a.ID, id, stateLive)
 	if err != nil {
 		return nil, "", err
 	}
@@ -883,12 +886,12 @@ func (s *Store) load(ctx context.Context, a account, id string, key []byte) (st 
 	}
 	return st, warning, s.tx(ctx, func(tx *sql.Tx) error {
 		for study, n := range newStudies {
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO studies VALUES (?, ?, nullif(?, ''), 'log', ?)`, study, a.ID, n.storage, n.chapters); err != nil {
+			if _, err := tx.Exec(`INSERT INTO studies VALUES ($1, $2, nullif($3, ''), 'log', $4) ON CONFLICT DO NOTHING`, study, a.ID, n.storage, n.chapters); err != nil {
 				return err
 			}
 		}
 		for i, b := range live {
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO blocks VALUES (?, ?, ?, ?, 'log', ?, ?, ?)`, b.id, a.ID, id, b.study, b.games, seqs[i], stateLive); err != nil {
+			if _, err := tx.Exec(`INSERT INTO blocks (id, account, storage, study, kind, games, seq, state) VALUES ($1, $2, $3, $4, 'log', $5, $6, $7) ON CONFLICT DO NOTHING`, b.id, a.ID, id, b.study, b.games, seqs[i], stateLive); err != nil {
 				return err
 			}
 		}
@@ -902,10 +905,10 @@ func (s *Store) load(ctx context.Context, a account, id string, key []byte) (st 
 			}
 			// How full these studies are is not known, so they take nothing new
 			// until something in them is deleted.
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO studies VALUES (?, ?, ?, 'file', ?)`, b.study, a.ID, id, studyChapters); err != nil {
+			if _, err := tx.Exec(`INSERT INTO studies VALUES ($1, $2, $3, 'file', $4) ON CONFLICT DO NOTHING`, b.study, a.ID, id, studyChapters); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO blocks VALUES (?, ?, ?, ?, 'file', ?, ?, ?)`, b.id, a.ID, id, b.study, b.games, b.seq, state); err != nil {
+			if _, err := tx.Exec(`INSERT INTO blocks (id, account, storage, study, kind, games, seq, state) VALUES ($1, $2, $3, $4, 'file', $5, $6, $7) ON CONFLICT DO NOTHING`, b.id, a.ID, id, b.study, b.games, b.seq, state); err != nil {
 				return err
 			}
 		}

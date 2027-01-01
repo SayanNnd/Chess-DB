@@ -77,7 +77,7 @@ func (s sealer) open(data []byte) ([]byte, error) {
 func (s *Store) account(ctx context.Context, id string) (account, error) {
 	a := account{ID: id}
 	var sealed []byte
-	err := s.db.QueryRowContext(ctx, `SELECT name, token, accepted IS NOT NULL, suspended, coalesce(budget, ?), auto_lock FROM accounts WHERE id = ?`,
+	err := s.db.QueryRowContext(ctx, `SELECT name, token, accepted IS NOT NULL, suspended, coalesce(budget, $1), auto_lock FROM accounts WHERE id = $2`,
 		s.limits.UserGames, id).Scan(&a.Name, &sealed, &a.Accepted, &a.Suspended, &a.Budget, &a.AutoLock)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, errSignIn
@@ -251,7 +251,7 @@ func (s *Store) saveLogin(ctx context.Context, token string) (string, error) {
 			}
 		}
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO accounts (id, name, token, created, connected) VALUES (?1, ?2, ?3, ?4, ?4)
+	_, err = s.db.ExecContext(ctx, `INSERT INTO accounts (id, name, token, created, connected) VALUES ($1, $2, $3, $4, $4)
 		ON CONFLICT (id) DO UPDATE SET name = excluded.name, token = excluded.token, connected = excluded.connected`, id, user.Username, sealed, s.now().Unix())
 	if err != nil {
 		return "", err
@@ -276,7 +276,7 @@ func (s *Store) disconnect(ctx context.Context, a account) error {
 	s.mu.Lock()
 	delete(s.tokens, a.ID)
 	s.mu.Unlock()
-	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET token = NULL WHERE id = ?`, a.ID)
+	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET token = NULL WHERE id = $1`, a.ID)
 	return err
 }
 
@@ -292,7 +292,7 @@ func (s *Store) deleteAccount(ctx context.Context, a account) error {
 	if err := s.disconnect(ctx, a); err != nil {
 		return err
 	}
-	jobs, err := s.jobs(ctx, `account = ?`, a.ID)
+	jobs, err := s.jobs(ctx, `account = $1`, a.ID)
 	if err != nil {
 		return err
 	}
@@ -303,15 +303,15 @@ func (s *Store) deleteAccount(ctx context.Context, a account) error {
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		for _, table := range []string{"sessions", "storages", "studies", "blocks", "jobs", "activity", "api_use"} {
-			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE account = ?`, a.ID); err != nil {
+			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE account = $1`, a.ID); err != nil {
 				return fmt.Errorf("delete from %s: %w", table, err)
 			}
 		}
 		if a.Suspended {
-			_, err := tx.Exec(`UPDATE accounts SET name = id, token = NULL, accepted = NULL, budget = NULL, auto_lock = 0 WHERE id = ?`, a.ID)
+			_, err := tx.Exec(`UPDATE accounts SET name = id, token = NULL, accepted = NULL, budget = NULL, auto_lock = 0 WHERE id = $1`, a.ID)
 			return err
 		}
-		_, err := tx.Exec(`DELETE FROM accounts WHERE id = ?`, a.ID)
+		_, err := tx.Exec(`DELETE FROM accounts WHERE id = $1`, a.ID)
 		return err
 	})
 }
@@ -320,17 +320,17 @@ func (s *Store) deleteAccount(ctx context.Context, a account) error {
 
 func (s *Store) startSession(ctx context.Context, account string) (string, error) {
 	secret := randomString()
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires < ?`, s.now().Unix()); err != nil {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires < $1`, s.now().Unix()); err != nil {
 		return "", err
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions (hash, account, expires, created) VALUES (?, ?, ?, ?)`,
+	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions (hash, account, expires, created) VALUES ($1, $2, $3, $4)`,
 		hash(secret), account, s.now().Add(sessionTime).Unix(), s.now().Unix())
 	return secret, err
 }
 
 func (s *Store) session(ctx context.Context, secret string) (account, error) {
 	var id string
-	err := s.db.QueryRowContext(ctx, `SELECT account FROM sessions WHERE hash = ? AND expires > ?`, hash(secret), s.now().Unix()).Scan(&id)
+	err := s.db.QueryRowContext(ctx, `SELECT account FROM sessions WHERE hash = $1 AND expires > $2`, hash(secret), s.now().Unix()).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return account{}, errSignIn
 	}
@@ -344,9 +344,9 @@ func (s *Store) session(ctx context.Context, secret string) (account, error) {
 }
 
 func (s *Store) endSession(ctx context.Context, secret string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE hash = ?`, hash(secret))
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE hash = $1`, hash(secret))
 	return err
 }
 
 // invited reports whether the operator lets an account use a hosted server.
-func (s *Store) invited(id string) bool { return !s.hosted() || s.allow[id] }
+func (s *Store) invited(id string) bool { return !s.hosted() || len(s.allow) == 0 || s.allow[id] }

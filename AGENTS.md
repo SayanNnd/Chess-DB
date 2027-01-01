@@ -11,6 +11,7 @@ go vet ./... && go test ./... check
 go test -race ./internal/...    needs a C compiler
 go test ./internal/server -bench . -run xx
 MEASURE=1 go test ./internal/server -run Measure -v          the numbers in the README
+go test ./internal/server -run TestPostgresHostedIndex -v   set CHESSDB_TEST_POSTGRES to a disposable loopback PostgreSQL URL
 ```
 
 For a trial run, use another folder and port: `serve -data SOME_TEMP_DIR -addr 127.0.0.1:8348`.
@@ -22,7 +23,8 @@ For a trial run, use another folder and port: `serve -data SOME_TEMP_DIR -addr 1
 - `internal/server`: Lichess client, storages, HTTP API, and the pages in `web`
 - `cmd/chessdb`: command line
 - `sdk`, `examples`: clients
-- `deploy`, `docs/hosting.md`: for a hosted server
+- `render.yaml`, `vercel.json`, `deploy`, `docs/hosting.md`: deployment and configuration
+- `internal/server/postgres.go` and `index_backup.go`: hosted PostgreSQL index and portable backup and restore
 
 In `internal/server`: `log.go` commits, blocks and replay; `sql.go`, `files.go`, `queue.go` (big files), `storage.go`, `apikey.go` (programs, storages loaded for them), `account.go` (sign-in, sessions), `store.go` (index, limits, operator), `views.go` (dashboard numbers), `server.go` (routes), `staging.go` (folder or S3), `upgrade.go`.
 

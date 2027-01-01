@@ -34,6 +34,7 @@ const usage = `Usage:
   chessdb decode GAMES.pgn FILE
   chessdb check GAMES.pgn                    (checks that any PGN parses; stores nothing)
   chessdb backup [-data DIR] NEW_DIR
+  chessdb restore-index BACKUP_DIR           (loads a backup into an empty DATABASE_URL index)
   chessdb admin [-data DIR] users | pause | resume | suspend USER | unsuspend USER
 
 Settings for limits, hosted mode and staging come from the environment, see docs/hosting.md.`
@@ -95,6 +96,12 @@ func run(args []string) error {
 		}
 		defer store.Close()
 		return store.Backup(flags.Arg(0))
+	case "restore-index":
+		flags.Parse(args)
+		if flags.NArg() != 1 {
+			return wrong
+		}
+		return server.RestorePostgresIndex(flags.Arg(0), os.Getenv("DATABASE_URL"), stagingConfig())
 	case "admin":
 		flags.Parse(args)
 		store, err := existing(data)
@@ -170,18 +177,26 @@ func check(in string, out io.Writer) error {
 // existing opens the index of a server that has run before. It must not create
 // an empty one and so hide a mistyped folder.
 func existing(data string) (*server.Store, error) {
+	if databaseURL := os.Getenv("DATABASE_URL"); databaseURL != "" {
+		return server.OpenOperatorIndex("", databaseURL)
+	}
 	if _, err := os.Stat(filepath.Join(data, "index.db")); err != nil {
 		return nil, err
 	}
 	return server.OpenIndex(data)
 }
 
-// config reads the settings from the environment.
-func config(data string, hosted bool) (server.Config, error) {
-	c := server.Config{Dir: data, LichessURL: "https://lichess.org", Limits: server.DefaultLimits, S3: server.S3Config{
+func stagingConfig() server.S3Config {
+	return server.S3Config{
 		Endpoint: os.Getenv("CHESSDB_S3_ENDPOINT"), Region: os.Getenv("CHESSDB_S3_REGION"), Bucket: os.Getenv("CHESSDB_S3_BUCKET"),
 		KeyID: os.Getenv("CHESSDB_S3_KEY_ID"), Secret: os.Getenv("CHESSDB_S3_SECRET"),
-	}}
+	}
+}
+
+// config reads the settings from the environment.
+func config(data string, hosted bool) (server.Config, error) {
+	c := server.Config{Dir: data, LichessURL: "https://lichess.org", Limits: server.DefaultLimits, S3: stagingConfig(),
+		DatabaseURL: os.Getenv("DATABASE_URL"), ProxyHost: os.Getenv("CHESSDB_PROXY_HOST")}
 	if url := os.Getenv("CHESSDB_LICHESS_URL"); url != "" {
 		c.LichessURL = url
 	}
@@ -208,7 +223,7 @@ func config(data string, hosted bool) (server.Config, error) {
 		c.PublicURL, c.Secret = os.Getenv("CHESSDB_PUBLIC_URL"), os.Getenv("CHESSDB_SECRET")
 		c.Allow = strings.FieldsFunc(os.Getenv("CHESSDB_ALLOW"), func(r rune) bool { return r == ',' || r == ' ' })
 		if c.PublicURL == "" {
-			return c, errors.New("hosted mode needs CHESSDB_PUBLIC_URL, CHESSDB_SECRET and CHESSDB_ALLOW, see docs/hosting.md")
+			return c, errors.New("hosted mode needs CHESSDB_PUBLIC_URL and CHESSDB_SECRET, see docs/hosting.md")
 		}
 	}
 	return c, nil

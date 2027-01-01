@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: chess-db
+    runtime: go
+    plan: free
+    region: singapore
+    autoDeployTrigger: "off"
+    buildCommand: mkdir -p build && CGO_ENABLED=0 go build -trimpath -o build/chessdb ./cmd/chessdb
+    startCommand: sh deploy/render-start.sh
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: CHESSDB_PUBLIC_URL
+        sync: false
+      - key: CHESSDB_PROXY_HOST
+        sync: false
+      - key: CHESSDB_SECRET
+        sync: false
+      - key: CHESSDB_S3_ENDPOINT
+        sync: false
+      - key: CHESSDB_S3_REGION
+        sync: false
+      - key: CHESSDB_S3_BUCKET
+        sync: false
+      - key: CHESSDB_S3_KEY_ID
+        sync: false
+      - key: CHESSDB_S3_SECRET
+        sync: false

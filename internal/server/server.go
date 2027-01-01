@@ -65,7 +65,7 @@ func NewHandler(s *Store) http.Handler {
 	mux.Handle("GET /", http.FileServerFS(web))
 	mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) { http.ServeFileFS(w, r, web, "docs.html") })
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		if err := s.db.PingContext(r.Context()); err != nil {
+		if err := s.pingIndex(r.Context()); err != nil {
 			fail(w, err)
 			return
 		}
@@ -164,7 +164,7 @@ func (h handler) guard(next http.Handler) http.Handler {
 		}
 		if h.hosted() {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
-			if r.Host != h.host {
+			if r.Host != h.host && (h.proxyHost == "" || r.Host != h.proxyHost) {
 				fail(w, &Error{Status: http.StatusForbidden, Message: "open this server by its public address"})
 				return
 			}
@@ -481,7 +481,7 @@ func (h handler) logout(w http.ResponseWriter, r *http.Request, a account) error
 }
 
 func (h handler) accept(w http.ResponseWriter, r *http.Request, a account) error {
-	if _, err := h.db.ExecContext(r.Context(), `UPDATE accounts SET accepted = ? WHERE id = ?`, h.now().Unix(), a.ID); err != nil {
+	if _, err := h.db.ExecContext(r.Context(), `UPDATE accounts SET accepted = $1 WHERE id = $2`, h.now().Unix(), a.ID); err != nil {
 		return err
 	}
 	return done(w)
@@ -499,7 +499,7 @@ func (h handler) settings(w http.ResponseWriter, r *http.Request, a account) err
 	if n := in.AutoLock; n != nil && *n != 0 && (*n < minAutoLock || *n > maxAutoLock) {
 		return &Error{Status: http.StatusBadRequest, Message: fmt.Sprintf("choose between %d and %d minutes, or 0 for never", minAutoLock, maxAutoLock)}
 	}
-	if _, err := h.db.ExecContext(r.Context(), `UPDATE accounts SET budget = coalesce(?, budget), auto_lock = coalesce(?, auto_lock) WHERE id = ?`,
+	if _, err := h.db.ExecContext(r.Context(), `UPDATE accounts SET budget = coalesce($1, budget), auto_lock = coalesce($2, auto_lock) WHERE id = $3`,
 		in.BigGames, in.AutoLock, a.ID); err != nil {
 		return err
 	}
@@ -521,7 +521,7 @@ func (h handler) showAccount(w http.ResponseWriter, r *http.Request, a account) 
 
 // signOutEverywhere ends every session of the account, this one too.
 func (h handler) signOutEverywhere(w http.ResponseWriter, r *http.Request, a account) error {
-	if _, err := h.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE account = ?`, a.ID); err != nil {
+	if _, err := h.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE account = $1`, a.ID); err != nil {
 		return err
 	}
 	h.lock(a.ID, "")

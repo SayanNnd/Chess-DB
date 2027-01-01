@@ -131,7 +131,7 @@ curl ${location.origin}/api/v1/files/notes/hello.txt \\
 
     h('section', { class: 'block' },
       h('div', { class: 'cards' },
-        h('div', {}, icon('folder'), h('h3', {}, 'Files next to the tables'), h('p', {}, 'Every storage also holds files in folders. A file that needs more games than one day allows is uploaded once, and the server sends a part each day until it is complete.')),
+        h('div', {}, icon('folder'), h('h3', {}, 'Files next to the tables'), h('p', {}, 'Every storage also holds files in folders. Upload a large file once and the server sends it in parts within your daily allowance.')),
         h('div', {}, icon('history'), h('h3', {}, 'Go back in time'), h('p', {}, 'Every write is a commit. Query the database as it was after any of them, and restore one. Restoring is a new commit, so nothing is lost.')),
         h('div', {}, icon('chess-knight'), h('h3', {}, 'Look at the games'), h('p', {}, 'Open any commit or file as a chess game and step through it, move by move, to see which bits each move carries.')))),
 

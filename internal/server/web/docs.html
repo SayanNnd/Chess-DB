@@ -706,7 +706,7 @@ fmt.Printf("%s\n", content)</pre>
 <h2>Big files</h2>
 <p>Large imports add load to Lichess. A queued file can use your entire daily game allowance and delay other writes. Lower the large-file budget in Settings to reserve games. Use <code>dry=1</code> to preview the cost before confirming with <code>queue=1</code>.</p>
 <p>A file of more than 16 KiB after compression does not fit in a normal request. Without <code>queue=1</code> you get status 413 with the code <code>needs_queue</code>, and the message says how many games and days it takes.</p>
-<p>With <code>queue=1</code> the server keeps an encrypted copy and sends a part of it every day. The answer has status 202, and the file can be read right away. One big file at a time can be on its way for each account. Follow, pause or cancel it in the dashboard.</p>
+<p>With <code>queue=1</code> the server keeps an encrypted copy and sends batches within your daily quota while the service runs. The answer has status 202, and the file can be read right away. Free hosted deployments pause sending when the service sleeps and resume when it wakes. One big file at a time can be on its way for each account. Follow, pause or cancel it in the dashboard.</p>
 </div>
 <div class="samples">
 <div class="examples" data-label="Ask first, then queue">
@@ -797,7 +797,7 @@ if errors.As(err, &amp;failed) {
 <tr><td><code>400</code></td><td><code>bad_request</code></td><td>The SQL, JSON, parameters or file name are wrong</td><td>Read <code>error</code>, fix the request</td></tr>
 <tr><td><code>401</code></td><td><code>invalid_api_key</code></td><td>No key was sent, or it was replaced or revoked</td><td>Check the header, or make a new key</td></tr>
 <tr><td><code>401</code></td><td><code>not_signed_in</code></td><td>Only the dashboard gives this one</td><td>Sign in</td></tr>
-<tr><td><code>403</code></td><td><code>forbidden</code></td><td>The request came from another website, by another address, or from an account that is not invited</td><td>Call from a server, by the public address</td></tr>
+<tr><td><code>403</code></td><td><code>forbidden</code></td><td>The request came from another website, used an unexpected hostname, or was blocked by an operator's optional allowlist</td><td>Use the public address or check the allowlist</td></tr>
 <tr><td><code>403</code></td><td><code>suspended</code></td><td>The operator suspended the account. Reading still works</td><td>Ask the operator</td></tr>
 <tr><td><code>403</code></td><td><code>notice_not_accepted</code></td><td>The fair-use notice was not accepted yet</td><td>Accept it in the dashboard</td></tr>
 <tr><td><code>404</code></td><td><code>not_found</code></td><td>No such file or commit</td><td>Check the name</td></tr>

@@ -92,7 +92,7 @@ The exact format is in [docs/plan.md](docs/plan.md).
 
 A 1 MiB file of incompressible data takes about 11,000 games. Chess-DB can send it across multiple days.
 
-- The file is compressed, encrypted and cut into blocks once. The encrypted blocks wait on disk or in an S3 bucket.
+- The file is compressed, encrypted and cut into blocks once. The encrypted blocks wait on disk in local mode or in a private Neon Object Storage bucket on Render.
 - Large uploads add load to Lichess and can use the entire account budget. Confirm once before sending a batch. Lower the budget in Settings to reserve games for other writes. The worker takes turns across accounts.
 - It needs neither the key nor the user. A restart continues where it stopped. After a crash it looks on Lichess for the last block before sending it again, so none is missing or doubled.
 - At the end it reads every block a second time and compares checksums, and only then adds the file.
@@ -118,7 +118,7 @@ Using several accounts to get around the limits is not tolerated. Lichess has no
 ## What the encryption protects
 
 - **Lichess**, and anyone who sees your studies, can tell that Chess-DB made them, how many games there are and when they came. They cannot read names or contents, or change something unnoticed.
-- **The index on disk** holds the names and sizes of storages, but no file name or SQL text. API keys are kept as hashes. For each API key there is also a copy of the storage key that only that API key can decrypt. The Lichess token is protected by your Windows account; on other systems in local mode, only by file permissions.
+- **The internal index** holds account and storage metadata, usage, and pending jobs. It uses SQLite locally and Neon PostgreSQL on Render. API keys are checked against stored hashes. Each API key can decrypt its own sealed copy of the storage key. Hosted Lichess tokens are encrypted with the server secret. Local mode uses Windows account protection or filesystem permissions on other platforms.
 - **Not protected**: a storage in use on a computer that someone else controls. The person who runs a server could read your storages from its memory while they are open or a program uses them.
 
 ## Command line
@@ -128,6 +128,7 @@ chessdb encode sample.bin games.pgn     turn a file into games, without Lichess 
 chessdb decode games.pgn recovered.bin
 chessdb check games.pgn                 check any PGN file
 chessdb backup NEW_DIR                  copy the index, without the Lichess login
+chessdb restore-index BACKUP_DIR        import a backup into an empty PostgreSQL index
 ```
 
 Use a storage on one server at a time.
@@ -143,7 +144,7 @@ Values of the first versions are no longer shown. Nothing of them was deleted. T
 
 ## Hosting
 
-[docs/hosting.md](docs/hosting.md) explains how to run it for a few invited people, with sign-in through Lichess. Ask Lichess first; a draft is there.
+[docs/hosting.md](docs/hosting.md) explains how to host it on Vercel, Render and Neon with open Lichess sign-in. The internal index and encrypted staging survive Render restarts. Queued uploads pause while the free service sleeps. Ask Lichess first using the draft in the guide.
 
 ## Development
 

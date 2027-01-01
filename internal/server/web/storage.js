@@ -289,7 +289,7 @@ async function upload(s, folder, files) {
       h('p', {}, `This takes ${plural(plans.reduce((n, p) => n + p.games, 0), 'game')}. ${plural(plans[0].left, 'game')} are left for the next 24 hours.`),
       big.length > 0 && callout([h('strong', {}, 'Large uploads put extra load on Lichess. '),
         `The queue can use ${limits.bigGames === limits.games ? 'all' : 'up to'} ${limits.bigGames.toLocaleString()} games per 24 hours. If you run out, other writes must wait. You can lower this budget in Settings.`], 'warn'),
-      big.length > 0 && h('p', {}, `Estimated time: ${plural(Math.max(...big.map(p => p.days)), 'day')}. Sending continues while locked. Keep the original until the upload finishes.`),
+      big.length > 0 && h('p', {}, `Estimated time: ${plural(Math.max(...big.map(p => p.days)), 'day')}. Sending can continue while locked whenever the server is awake. Keep the original until the upload finishes.`),
       big.length > 1 && callout('Only one big file can be on its way at a time, so the others will be refused.', 'bad'),
     ],
     act: async () => {

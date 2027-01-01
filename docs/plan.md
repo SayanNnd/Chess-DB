@@ -9,7 +9,7 @@ A small experiment that offers storages, each with a SQL database and a file buc
 One Go binary with two modes:
 
 - **Local**: on your own computer, reachable from this computer only, no sign-in. The default, and for development.
-- **Hosted**: a public HTTPS server that runs all day for a few invited users, who sign in with Lichess.
+- **Hosted**: a public HTTPS server with Lichess sign-in open by default. Operators can set an allowlist. The free Render service sleeps when idle.
 
 ## Status
 
@@ -32,12 +32,19 @@ One Go binary with two modes:
 
 ## Architecture
 
+Hosted deployment uses Vercel for the static dashboard, a single Render Free
+service for the Go process, Neon PostgreSQL for the internal index and Neon
+Object Storage for encrypted upload staging. Local mode keeps its SQLite
+index. The user's SQL engine and Lichess game format stay the same. PostgreSQL
+needs versioned schema setup, an operator backup and restore path, and tests
+with the same fake Lichess used for SQLite.
+
 ```text
 browser dashboard ----\
                        >-- HTTP server -- open storages in memory -- log of commits -- blocks -- games -- Lichess studies
 programs with API key -/        |                                                                  ^
-                                +-- index.db: names, study IDs, hashes, sessions, usage            |
-                                +-- staging: encrypted blocks of big files (folder or S3) -- daily worker
+                                +-- index: local SQLite or hosted PostgreSQL                     |
+                                +-- staging: local folder or Neon Object Storage ---------- worker
 ```
 
 - `codec`: bytes to games and back. Knows nothing about Lichess.
@@ -215,7 +222,7 @@ Acceptance: every main flow in a browser at desktop and phone width with a clean
 
 ### 7. Hosted mode
 
-- An explicit setting. It refuses to start without a public HTTPS address, a server secret and an allowlist of Lichess accounts.
+- Hosted mode requires a public HTTPS address and a server secret. Any Lichess account can sign in by default. Set an explicit allowlist to restrict sign-in.
 - Sign-in with Lichess, no passwords. Sessions in `Secure`, `HttpOnly`, `SameSite` cookies that expire, stored as hashes. Requests that change something must come from the app's own origin.
 - Every storage, file, job, key and number is looked up together with the signed-in account.
 - Lichess tokens are encrypted at rest with the server secret. Storage keys stay in memory, apart from the copy that only the API key opens. None is ever logged.
@@ -228,7 +235,7 @@ Acceptance: user A reaches nothing of user B by any route, sessions and forged r
 ### 8. Big files
 
 - Before sending a batch with a large file, the dashboard asks once for confirmation and warns about load on Lichess and exhausting the shared account budget. API clients opt in with `queue=1`.
-- The server compresses, encrypts and stages the blocks once in an S3-compatible bucket when hosted or in the data folder when local. A worker sends a pack each day. Users can lower the large-file budget to reserve games for other writes.
+- The server compresses, encrypts and stages the blocks once in Neon Object Storage when hosted on Render or in the data folder when local. A worker sends batches within the daily limits while the process is running. Users can lower the large-file budget to reserve games for other writes.
 - Nothing needs the key or the user while sending, so it continues after a restart, with the storage locked. The last step, adding the file to the log, waits until somebody opens the storage or a program uses it.
 - Each block is marked before it is sent and read back after. After a crash, the worker looks on Lichess for the marked block before sending again, so none is missing or doubled.
 - Until it is finished, the file downloads from staging and is marked as not fully on Lichess, and recovery elsewhere cannot restore it. The staged copy is deleted only after all blocks were read back again and the whole file's checksum matches.
@@ -288,7 +295,7 @@ JSON documents in collections, as a layer over the SQL database, so that the log
 
 ## Out of scope
 
-Open sign-up, billing, several Lichess accounts for one user, any way around Lichess limits, automated play, the S3 protocol as an API for users, and several server processes on one index. Local mode does not protect against programs running as the same user on the computer. In hosted mode, the operator could read an open storage from memory, and one that a program uses.
+Billing, several Lichess accounts for one user, any way around Lichess limits, automated play, the S3 protocol as an API for users, and several server processes on one index. Local mode does not protect against programs running as the same user on the computer. In hosted mode, the operator could read an open storage from memory, and one that a program uses.
 
 ## Decisions
 
@@ -308,12 +315,12 @@ Open sign-up, billing, several Lichess accounts for one user, any way around Lic
 | 2026-12-31 | Storages cannot be renamed | The name is in the first commit of the log, which nothing may change |
 | 2026-12-31 | Open storages can lock themselves after a chosen idle time | The server holds the key of an open one |
 | 2026-12-31 | An API key works without opening the storage first (reverses `423` for a locked one) | Programs must run on their own, also after a restart. The price is that an API key alone opens the data |
-| 2026-12-31 | A hosted mode for a few invited users (reverses "local toy for one person, no hosting") | Big files take days, so the sender must run all day |
+| 2026-12-31 | A hosted mode for a few invited users (reverses "local toy for one person, no hosting") | Big files take days and the sender can resume after a restart |
 | 2026-12-31 | Files up to 1 MiB (reverses 4 MiB) | A larger file would take months and put needless load on Lichess |
 | 2026-12-31 | 5 MiB per account (reverses 10 MiB) | Little room for abuse |
 | 2026-12-31 | Limits per user and for the whole server, a fair-use notice, suspension, a pause switch | This shows an idea and must not harm Lichess |
 | 2026-12-31 | Our own move generator and PGN reader; the chess library only checks them in tests | Generating legal moves took nearly all the time |
-| 2026-12-31 | Big files wait in an S3 bucket when hosted (reverses the data folder for that mode) | The user sends the file once and leaves |
+| 2026-12-31 | The free hosted setup uses Render, Vercel, Neon PostgreSQL and Neon Object Storage in Singapore | Render can sleep or lose its disk without losing the index or encrypted upload staging |
 
 ## Ideas, not scheduled
 

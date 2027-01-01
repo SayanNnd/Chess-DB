@@ -313,7 +313,9 @@ func (e *env) send(method, path string, body any, header http.Header) *http.Resp
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if e.config.PublicURL != "" {
+	if e.config.ProxyHost != "" {
+		req.Host = e.config.ProxyHost
+	} else if e.config.PublicURL != "" {
 		req.Host = strings.TrimPrefix(e.config.PublicURL, "https://")
 	}
 	if c := e.cookies[e.user]; c != "" {

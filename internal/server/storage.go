@@ -251,7 +251,7 @@ func (s *Store) createStorage(ctx context.Context, a account, name string) (id, 
 	defer release()
 	var count int
 	var taken bool
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*), coalesce(max(name = ?), 0) FROM storages WHERE account = ?`, name, a.ID).Scan(&count, &taken); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*), count(CASE WHEN name = $1 THEN 1 END) > 0 FROM storages WHERE account = $2`, name, a.ID).Scan(&count, &taken); err != nil {
 		return "", "", err
 	}
 	if taken {
@@ -267,7 +267,7 @@ func (s *Store) createStorage(ctx context.Context, a account, name string) (id, 
 	for used := true; used; {
 		rand.Read(st.key)
 		st.id = fingerprint(st.key)
-		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM blocks WHERE account = ? AND storage = ?)`, a.ID, st.id).Scan(&used); err != nil {
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM blocks WHERE account = $1 AND storage = $2)`, a.ID, st.id).Scan(&used); err != nil {
 			return "", "", err
 		}
 	}
@@ -334,7 +334,7 @@ func (s *Store) deleteStorage(ctx context.Context, a account, id, name string) (
 	}
 	defer release()
 	var real string
-	err = s.db.QueryRowContext(ctx, `SELECT name FROM storages WHERE account = ? AND id = ?`, a.ID, id).Scan(&real)
+	err = s.db.QueryRowContext(ctx, `SELECT name FROM storages WHERE account = $1 AND id = $2`, a.ID, id).Scan(&real)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, errNotFound
 	}
@@ -344,7 +344,7 @@ func (s *Store) deleteStorage(ctx context.Context, a account, id, name string) (
 	if name != real {
 		return 0, &Error{Status: http.StatusBadRequest, Message: "the name does not match, so nothing was deleted"}
 	}
-	jobs, err := s.jobs(ctx, `storage = ? AND account = ?`, id, a.ID)
+	jobs, err := s.jobs(ctx, `storage = $1 AND account = $2`, id, a.ID)
 	if err != nil {
 		return 0, err
 	}
@@ -360,18 +360,18 @@ func (s *Store) deleteStorage(ctx context.Context, a account, id, name string) (
 		}
 	}
 	err = s.tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`UPDATE blocks SET state = ? WHERE account = ? AND storage = ?`, stateGarbage, a.ID, id); err != nil {
+		if _, err := tx.Exec(`UPDATE blocks SET state = $1 WHERE account = $2 AND storage = $3`, stateGarbage, a.ID, id); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(`SELECT coalesce(sum(games), 0) FROM blocks WHERE account = ? AND storage = ?`, a.ID, id).Scan(&games); err != nil {
+		if err := tx.QueryRow(`SELECT coalesce(sum(games), 0) FROM blocks WHERE account = $1 AND storage = $2`, a.ID, id).Scan(&games); err != nil {
 			return err
 		}
 		for _, table := range []string{"jobs", "api_use"} {
-			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE account = ? AND storage = ?`, a.ID, id); err != nil {
+			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE account = $1 AND storage = $2`, a.ID, id); err != nil {
 				return err
 			}
 		}
-		_, err := tx.Exec(`DELETE FROM storages WHERE account = ? AND id = ?`, a.ID, id)
+		_, err := tx.Exec(`DELETE FROM storages WHERE account = $1 AND id = $2`, a.ID, id)
 		return err
 	})
 	if err != nil {

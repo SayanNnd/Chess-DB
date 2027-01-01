@@ -42,13 +42,15 @@ const (
 
 // Config says how to run. PublicURL turns on hosted mode.
 type Config struct {
-	Dir        string
-	LichessURL string
-	PublicURL  string
-	Secret     string   // protects Lichess tokens at rest when hosted
-	Allow      []string // Lichess usernames that may sign in when hosted
-	S3         S3Config // staging for big files; a folder in Dir without it
-	Limits     Limits
+	Dir         string
+	DatabaseURL string // PostgreSQL index, or SQLite in Dir when empty
+	LichessURL  string
+	PublicURL   string
+	ProxyHost   string   // exact host used by the reverse proxy to reach this server
+	Secret      string   // protects Lichess tokens at rest when hosted
+	Allow       []string // restrict hosted sign-in to these usernames when nonempty
+	S3          S3Config // staging for big files; a folder in Dir without it
+	Limits      Limits
 }
 
 // DefaultLimits are the ones docs/plan.md lists.
@@ -63,22 +65,28 @@ func (c Config) check() error {
 		return errors.New("Lichess takes at most 1000 games a day from one account")
 	}
 	if c.PublicURL == "" {
+		if c.DatabaseURL != "" || c.ProxyHost != "" {
+			return errors.New("DATABASE_URL and CHESSDB_PROXY_HOST require hosted mode")
+		}
 		return nil
 	}
 	u, err := url.Parse(c.PublicURL)
-	if err != nil || u.Scheme != "https" || u.Host == "" || strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.User != nil {
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.User != nil {
 		return errors.New("hosted mode needs the public address as https://NAME, without a path")
+	}
+	if c.ProxyHost != "" && !proxyHostname.MatchString(c.ProxyHost) {
+		return errors.New("CHESSDB_PROXY_HOST must be a bare lowercase hostname")
+	}
+	if c.DatabaseURL != "" && c.S3 == (S3Config{}) {
+		return errors.New("PostgreSQL hosting requires an S3 staging bucket")
 	}
 	if len(c.Secret) < 32 {
 		return errors.New("hosted mode needs a server secret of at least 32 random characters")
 	}
-	if len(c.Allow) == 0 {
-		return errors.New("hosted mode needs a list of the Lichess accounts that may sign in")
-	}
 	return nil
 }
 
-const schema = `
+const indexSchema = `
 CREATE TABLE IF NOT EXISTS accounts (
 	id TEXT PRIMARY KEY, -- Lichess username in lower case
 	name TEXT NOT NULL,
@@ -149,10 +157,10 @@ CREATE TABLE IF NOT EXISTS jobs (
 	created INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_account ON jobs (account);
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-PRAGMA user_version = 3;`
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);`
 
 const indexVersion = 3
+const schema = indexSchema + "PRAGMA user_version = 3;"
 
 const (
 	statePending = iota
@@ -160,12 +168,14 @@ const (
 	stateGarbage
 )
 
-// Store is the state of one server. The games on Lichess are the data; the
-// index in SQLite says where they are, and can be rebuilt from them.
+// Store is the state of one server. The games on Lichess hold user data.
 type Store struct {
 	db        *sql.DB
+	indexLock *sql.Conn
 	dir       string
 	publicURL string
+	proxyHost string
+	postgres  bool
 	lichess   *lichess
 	sealer    sealer
 	staging   staging
@@ -200,7 +210,8 @@ func Open(c Config) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{
-		dir: c.Dir, publicURL: strings.TrimRight(c.PublicURL, "/"), lichess: remote, sealer: newSealer(c.Secret), limits: c.Limits,
+		dir: c.Dir, publicURL: strings.TrimRight(c.PublicURL, "/"), proxyHost: c.ProxyHost, postgres: c.DatabaseURL != "",
+		lichess: remote, sealer: newSealer(c.Secret), limits: c.Limits,
 		allow: map[string]bool{}, now: time.Now, work: make(chan struct{}, 1),
 		logins: map[string]pendingLogin{}, open: map[string]*storage{}, loads: map[string]*loading{}, loadWait: 25 * time.Second, turns: map[string]*turn{},
 		retry: map[string]retry{}, windows: map[string]*window{}, tokens: map[string]unsealed{}, apiUse: map[apiDay]int{},
@@ -209,21 +220,33 @@ func Open(c Config) (*Store, error) {
 	for _, name := range c.Allow {
 		s.allow[strings.ToLower(name)] = true
 	}
-	if err := os.MkdirAll(c.Dir, 0o700); err != nil {
-		return nil, err
+	if !s.postgres {
+		if err := os.MkdirAll(c.Dir, 0o700); err != nil {
+			return nil, err
+		}
 	}
 	if s.staging, err = newStaging(c.S3, filepath.Join(c.Dir, "staging")); err != nil {
 		return nil, err
 	}
-	if s.db, err = openIndex(c.Dir); err != nil {
+	if s.db, err = connectIndex(c.Dir, c.DatabaseURL); err != nil {
 		return nil, err
 	}
-	err = s.upgrade()
+	if s.postgres {
+		s.indexLock, err = lockPostgresIndex(s.db)
+		if err == nil {
+			err = upgradePostgres(s.db)
+		}
+	} else {
+		err = s.upgrade()
+	}
 	if err == nil {
 		// What a stopped server left unconfirmed was never reported as done.
-		_, err = s.db.Exec(`UPDATE blocks SET state = ? WHERE state = ? AND seq > 0`, stateGarbage, statePending)
+		_, err = s.db.Exec(`UPDATE blocks SET state = $1 WHERE state = $2 AND seq > 0`, stateGarbage, statePending)
 	}
 	if err != nil {
+		if s.indexLock != nil {
+			s.indexLock.Close()
+		}
 		s.db.Close()
 		return nil, fmt.Errorf("open index: %w", err)
 	}
@@ -244,9 +267,20 @@ func openIndex(dir string) (*sql.DB, error) {
 // OpenIndex opens only the index, next to a running server, for the operator's
 // commands and backups.
 func OpenIndex(dir string) (*Store, error) {
-	db, err := openIndex(dir)
+	return OpenOperatorIndex(dir, "")
+}
+
+func OpenOperatorIndex(dir, databaseURL string) (*Store, error) {
+	db, err := connectIndex(dir, databaseURL)
 	if err != nil {
 		return nil, err
+	}
+	if databaseURL != "" {
+		if err := checkPostgresVersion(db); err != nil {
+			db.Close()
+			return nil, err
+		}
+		return &Store{db: db, postgres: true, now: time.Now, end: func() {}}, nil
 	}
 	var version int
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != indexVersion {
@@ -258,7 +292,18 @@ func OpenIndex(dir string) (*Store, error) {
 
 func (s *Store) Close() error {
 	s.end()
-	return errors.Join(s.saveAPIUse(context.Background()), s.db.Close())
+	err := s.saveAPIUse(context.Background())
+	if s.indexLock != nil {
+		err = errors.Join(err, s.indexLock.Close())
+	}
+	return errors.Join(err, s.db.Close())
+}
+
+func (s *Store) pingIndex(ctx context.Context) error {
+	if s.indexLock != nil {
+		return s.indexLock.PingContext(ctx)
+	}
+	return s.db.PingContext(ctx)
 }
 
 func (s *Store) hosted() bool { return s.publicURL != "" }
@@ -310,7 +355,7 @@ func (s *Store) hold(ctx context.Context, name string) (release func(), err erro
 
 func (s *Store) note(ctx context.Context, account, storage, format string, args ...any) {
 	// Only a line on the dashboard, so failing to write it is not worth an error.
-	s.db.ExecContext(ctx, `INSERT INTO activity (account, storage, at, text) VALUES (?, ?, ?, ?)`,
+	s.db.ExecContext(ctx, `INSERT INTO activity (account, storage, at, text) VALUES ($1, $2, $3, $4)`,
 		account, storage, s.now().Unix(), strings.Replace(fmt.Sprintf(format, args...), " 1 games", " 1 game", 1))
 }
 
@@ -325,10 +370,10 @@ type usage struct {
 
 func (s *Store) usage(ctx context.Context, account string) (u usage, err error) {
 	err = s.db.QueryRowContext(ctx, `SELECT
-		coalesce(sum(games) FILTER (WHERE account = ?1), 0),
-		coalesce(sum(games) FILTER (WHERE account = ?1 AND big), 0),
-		coalesce(sum(studies) FILTER (WHERE account = ?1), 0),
-		coalesce(sum(games), 0) FROM usage WHERE at > ?2`, account, s.now().Add(-day).Unix()).
+		coalesce(sum(games) FILTER (WHERE account = $1), 0),
+		coalesce(sum(games) FILTER (WHERE account = $1 AND big <> 0), 0),
+		coalesce(sum(studies) FILTER (WHERE account = $1), 0),
+		coalesce(sum(games), 0) FROM usage WHERE at > $2`, account, s.now().Add(-day).Unix()).
 		Scan(&u.Games, &u.Big, &u.Studies, &u.Server)
 	return u, err
 }
@@ -336,7 +381,7 @@ func (s *Store) usage(ctx context.Context, account string) (u usage, err error) 
 // freeAt says when enough games of the last 24 hours are old enough.
 // A condition picks which games count.
 func (s *Store) freeAt(ctx context.Context, need int, condition string, args ...any) (time.Time, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT at, games FROM usage WHERE at > ? AND `+condition+` ORDER BY at`,
+	rows, err := s.db.QueryContext(ctx, `SELECT at, games FROM usage WHERE at > $1 AND `+condition+` ORDER BY at`,
 		append([]any{s.now().Add(-day).Unix()}, args...)...)
 	if err != nil {
 		return time.Time{}, err
@@ -365,8 +410,8 @@ func (s *Store) room(ctx context.Context, a account, games int, big bool) error 
 		args        []any
 		on          bool
 	}{
-		{u.Games, s.limits.UserGames, "your account", `account = ?`, []any{a.ID}, true},
-		{u.Big, a.Budget, "big files in your account", `account = ? AND big`, []any{a.ID}, big},
+		{u.Games, s.limits.UserGames, "your account", `account = $2`, []any{a.ID}, true},
+		{u.Big, a.Budget, "big files in your account", `account = $2 AND big <> 0`, []any{a.ID}, big},
 		{u.Server, s.limits.ServerGames, "this whole server", `true`, nil, s.limits.ServerGames > 0},
 	} {
 		if !l.on || l.used+games <= l.limit {
@@ -389,8 +434,8 @@ func (s *Store) room(ctx context.Context, a account, games int, big bool) error 
 // on their way, databases and their history.
 func (s *Store) space(ctx context.Context, account string) (used int64, err error) {
 	err = s.db.QueryRowContext(ctx, `SELECT
-		(SELECT coalesce(sum(db_bytes + log_bytes + file_bytes), 0) FROM storages WHERE account = ?1) +
-		(SELECT coalesce(sum(size), 0) FROM jobs WHERE account = ?1)`, account).Scan(&used)
+		(SELECT coalesce(sum(db_bytes + log_bytes + file_bytes), 0) FROM storages WHERE account = $1) +
+		(SELECT coalesce(sum(size), 0) FROM jobs WHERE account = $1)`, account).Scan(&used)
 	return used, err
 }
 
@@ -451,8 +496,8 @@ func (s *Store) saveAPIUse(ctx context.Context) error {
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		for d, n := range use {
-			if _, err := tx.Exec(`INSERT INTO api_use SELECT account, id, ?, ? FROM storages WHERE account = ? AND id = ?
-				ON CONFLICT DO UPDATE SET requests = requests + excluded.requests`, d.day, n, d.account, d.storage); err != nil {
+			if _, err := tx.Exec(`INSERT INTO api_use SELECT account, id, $1, $2 FROM storages WHERE account = $3 AND id = $4
+				ON CONFLICT (account, storage, day) DO UPDATE SET requests = api_use.requests + excluded.requests`, d.day, n, d.account, d.storage); err != nil {
 				return err
 			}
 		}
@@ -473,7 +518,16 @@ func (s *Store) mayRead(a account) error {
 // ---- For the operator ----
 
 func (s *Store) Paused() (paused bool, err error) {
-	err = s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'paused')`).Scan(&paused)
+	const query = `SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'paused')`
+	if s.indexLock != nil {
+		// Use the lock-owning connection before any Lichess request. A writer
+		// whose connection was lost must not continue using the general pool.
+		ctx, cancel := context.WithTimeout(s.life, 10*time.Second)
+		defer cancel()
+		err = s.indexLock.QueryRowContext(ctx, query).Scan(&paused)
+	} else {
+		err = s.db.QueryRow(query).Scan(&paused)
+	}
 	return paused, err
 }
 
@@ -481,7 +535,7 @@ func (s *Store) Paused() (paused bool, err error) {
 func (s *Store) Pause(on bool) error {
 	query := `DELETE FROM settings WHERE key = 'paused'`
 	if on {
-		query = `INSERT OR REPLACE INTO settings VALUES ('paused', '1')`
+		query = `INSERT INTO settings VALUES ('paused', '1') ON CONFLICT (key) DO NOTHING`
 	}
 	_, err := s.db.Exec(query)
 	return err
@@ -489,7 +543,7 @@ func (s *Store) Pause(on bool) error {
 
 // Suspend takes away or gives back an account's right to write.
 func (s *Store) Suspend(name string, on bool) error {
-	r, err := s.db.Exec(`UPDATE accounts SET suspended = ? WHERE id = ?`, on, strings.ToLower(name))
+	r, err := s.db.Exec(`UPDATE accounts SET suspended = $1 WHERE id = $2`, flagInt(on), strings.ToLower(name))
 	if err != nil {
 		return err
 	}
@@ -502,7 +556,7 @@ func (s *Store) Suspend(name string, on bool) error {
 // Users lists the accounts with their use, for the operator.
 func (s *Store) Users() ([]string, error) {
 	rows, err := s.db.Query(`SELECT a.name, a.suspended,
-		(SELECT coalesce(sum(games), 0) FROM usage u WHERE u.account = a.id AND at > ?),
+		(SELECT coalesce(sum(games), 0) FROM usage u WHERE u.account = a.id AND at > $1),
 		(SELECT coalesce(sum(db_bytes + log_bytes + file_bytes), 0) FROM storages s WHERE s.account = a.id)
 		FROM accounts a ORDER BY a.id`, s.now().Add(-day).Unix())
 	if err != nil {
@@ -529,6 +583,9 @@ func (s *Store) Users() ([]string, error) {
 // Backup copies the index into a new directory that works as a data directory.
 // Lichess tokens and sessions are left out. The data itself is on Lichess.
 func (s *Store) Backup(dest string) error {
+	if s.postgres {
+		return s.backupPostgres(dest)
+	}
 	if err := os.Mkdir(dest, 0o700); err != nil {
 		return err
 	}

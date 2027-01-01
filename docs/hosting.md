@@ -1,139 +1,80 @@
 # Hosting Chess-DB
 
-How to run Chess-DB as a small public server for a few people you invite. Nothing here has been done for you: no server exists, and no account was made. Prices and limits were checked on 31 December 2026 and can change.
+The free hosted setup runs one Go service on Render, serves the dashboard on Vercel, and keeps the internal index and encrypted upload staging on Neon in Singapore. Lichess holds completed user data. The Go service uses PostgreSQL for accounts, sessions, API key validation, study references, usage, and upload progress. Users still run SQLite through the Chess-DB SQL API.
 
-**Ask Lichess first.** Its rules do not clearly allow this use. A draft message is [below](#message-to-lichess). Until they agree, use the local mode.
+**Ask Lichess first.** Its rules do not clearly allow this use. A draft is [below](#message-to-lichess).
 
-## What you need
+## Set up Neon
 
-| Thing | Recommendation | Why |
-| --- | --- | --- |
-| A computer that is always on | One [Oracle Cloud Always Free](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm) virtual machine, shape `VM.Standard.E2.1.Micro` | It does not sleep, and has a real disk and 1 GB of memory. Chess-DB uses about 14 MB when idle, and limits SQL to 128 MB. |
-| A bucket for waiting files | [Backblaze B2](https://www.backblaze.com/cloud-storage/pricing) | The first 10 GB are free, it has an [S3 API](https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api), and its [sign-up](https://www.backblaze.com/sign-up/b2-cloud-storage-backup-archive) asks for no card. |
-| A name for HTTPS | [DuckDNS](https://www.duckdns.org/), or a domain you own | Free. [Caddy](https://caddyserver.com/docs/quick-starts/reverse-proxy) then gets the certificate by itself. |
+1. Use the Singapore project (`aws-ap-southeast-1`). Create a dedicated database for Chess-DB. Save the **direct** TLS connection URL from Neon Connect with `sslmode=require` or stronger. Chess-DB holds a PostgreSQL session lock so only one writer can run. Use the endpoint without `-pooler`.
+2. Enable Neon Object Storage on the production branch and create a private bucket. Use the branch's S3 endpoint, signing region, access key ID, and secret access key. Use the region shown for the storage API, usually `ap-southeast-1`. Enter the HTTPS endpoint without a bucket name or path.
+3. Use the same branch for PostgreSQL and Object Storage. Keep the connection URL and S3 credentials private.
 
-Things to know about Oracle:
+## Set up Render
 
-- Most people need a [phone number and a credit card](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier.htm) to sign up. Oracle says that the card is not charged unless you upgrade.
-- It gives 200 GB of disk and 10 TB of outgoing data a month. Chess-DB sends a few MB a day.
-- **It may take back a machine that is idle**, which it defines as low processor and network use over 7 days. Chess-DB is idle most of the time, so this can happen. Finished data is safe on Lichess, but the index and files still waiting would be gone, so make [backups](#backup-and-restore).
-- The free machine can only be made in your home region, which you choose once.
+Create a **Free** Go Web Service in **Singapore**. Import [render.yaml](../render.yaml) as a Blueprint or use these settings for a manually created service:
 
-Others that were checked:
-
-| Service | Problem |
+| Setting | Value |
 | --- | --- |
-| [Render, free](https://render.com/docs/free) | Sleeps after 15 minutes without visitors, and has no lasting disk. |
-| [Google Cloud e2-micro](https://docs.cloud.google.com/free/docs/free-cloud-features) | A good second choice: always on, with a disk. But its price list has [$0.005 an hour for a public IPv4 address](https://cloud.google.com/vpc/pricing), about $3.60 a month, and names no exception for the free machine. It also needs a billing account. |
-| [Cloudflare R2](https://developers.cloudflare.com/r2/pricing/) as the bucket | 10 GB free and works too, but you must [go through a checkout](https://developers.cloudflare.com/r2/get-started/) first. |
+| Build command | `mkdir -p build && CGO_ENABLED=0 go build -trimpath -o build/chessdb ./cmd/chessdb` |
+| Start command | `sh deploy/render-start.sh` |
+| Health check | `/healthz` |
+| Auto-deploy | Off |
 
-The bucket is optional. Without it, waiting files stay on the machine's disk, encrypted the same way. A bucket means that losing the machine does not lose them, as long as you also have a backup of the index.
+Render provides `PORT`. The start script runs Chess-DB in hosted mode on `0.0.0.0:$PORT`. Use the Go toolchain version in [go.mod](../go.mod). If the first start is missing the Vercel or Render URL, set the variables once you have both hostnames and retry.
 
-## What you create
+| Render environment variable | Value |
+| --- | --- |
+| `DATABASE_URL` | Direct Neon TLS URL |
+| `CHESSDB_PUBLIC_URL` | Exact Vercel production URL, such as `https://your-chess-db.vercel.app` |
+| `CHESSDB_PROXY_HOST` | Exact Render hostname, such as `your-chess-db.onrender.com`, with no scheme or port |
+| `CHESSDB_SECRET` | Stable server secret of at least 32 random characters |
+| `CHESSDB_ALLOW` | Optional comma-separated Lichess usernames. Leave this unset or empty for open sign-in. |
+| `CHESSDB_S3_ENDPOINT` | Neon branch's HTTPS S3 endpoint |
+| `CHESSDB_S3_REGION` | S3 signing region from Neon |
+| `CHESSDB_S3_BUCKET` | Private staging bucket name |
+| `CHESSDB_S3_KEY_ID` | Neon S3 access key ID |
+| `CHESSDB_S3_SECRET` | Neon S3 secret access key |
 
-1. An Oracle Cloud account and one virtual machine with Ubuntu.
-2. A DuckDNS name that points to the machine's public address.
-3. A Backblaze account, a **private** bucket, and an application key that can read and write **that bucket only**. In the bucket's lifecycle settings choose [Keep only the last version](https://www.backblaze.com/docs/cloud-storage-lifecycle-rules). Otherwise deleted files stay there as hidden versions.
+[deploy/chessdb.env.example](../deploy/chessdb.env.example) also lists the optional limits. Keep real values in Render's environment settings. Changing the server secret requires users to reconnect to Lichess.
 
-Lichess needs no registration. The app signs in with its public OAuth flow, which has no client secret.
+The first start creates the versioned PostgreSQL schema. Leave the destination empty until restore if you plan to import a local backup. The backend accepts the Vercel host and the configured Render host. Browser API requests still use the Vercel origin, redirects still use the Vercel callback, and forwarded host headers have no effect.
 
-Keep the bucket key and the server secret out of chats, screenshots and Git.
+## Set up Vercel
 
-## Settings
+Use a Hobby project for personal, non-commercial hosting. Import this repository, select **Other**, and leave the build command unset. [vercel.json](../vercel.json) points Vercel at `internal/server/web`. Replace every occurrence of `render-origin.example.invalid` with the Render hostname before deployment. The API, OAuth callback, and health check forward to Render. The frontend and `/docs` are served by Vercel. Apply backend changes on Render before frontend changes that depend on them.
 
-They come from the environment. [deploy/chessdb.env.example](../deploy/chessdb.env.example) has all of them.
-
-| Variable | Needed | Value |
-| --- | --- | --- |
-| `CHESSDB_PUBLIC_URL` | yes | `https://YOUR-NAME.duckdns.org` |
-| `CHESSDB_SECRET` | yes | At least 32 random characters: `openssl rand -base64 32`. It encrypts the Lichess tokens in the index. If you lose or change it, everyone signs in again. |
-| `CHESSDB_ALLOW` | yes | Lichess usernames that may sign in, separated by commas |
-| `CHESSDB_S3_ENDPOINT` | for a bucket | From the bucket's page, such as `https://s3.us-east-005.backblazeb2.com` |
-| `CHESSDB_S3_REGION` | for a bucket | The middle part of that address, such as `us-east-005` |
-| `CHESSDB_S3_BUCKET` | for a bucket | The bucket's name |
-| `CHESSDB_S3_KEY_ID`, `CHESSDB_S3_SECRET` | for a bucket | The application key |
-| `CHESSDB_GAMES_PER_USER` | no | 1,000 per rolling 24 hours, also the maximum. Large files share this allowance. |
-| `CHESSDB_GAMES_PER_SERVER` | no | 0 disables the shared cap (default). Set at least 63 to cap all users together. |
-| `CHESSDB_ACCOUNT_BYTES` | no | 5242880 |
-| `CHESSDB_STORAGES` | no | 5 per account |
-| `CHESSDB_REQUESTS` | no | 60 API requests, and 60 reads from Lichess, per account and minute |
-
-Without the first three, the server refuses to start in hosted mode.
-
-## Steps
-
-**1. Build on your own computer.** The small machine has too little memory to compile comfortably. In the repository folder, with PowerShell:
-
-```powershell
-$env:GOOS = 'linux'; $env:GOARCH = 'amd64'; $env:CGO_ENABLED = '0'
-go build -trimpath -ldflags '-s -w' -o chessdb-linux ./cmd/chessdb
-Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED
-scp chessdb-linux deploy/chessdb.service deploy/chessdb.env.example deploy/Caddyfile ubuntu@ADDRESS:
-```
-
-For an Arm machine use `arm64`.
-
-**2. Open the ports.** Allow TCP 80 and 443 from everywhere, in the machine's security list in the Oracle console. Oracle's Ubuntu images also have a firewall of their own:
-
-```bash
-sudo iptables -I INPUT -p tcp -m multiport --dports 80,443 -j ACCEPT
-sudo netfilter-persistent save
-```
-
-Keep port 8347 closed. Only Caddy talks to it.
-
-**3. Install**, on the machine:
-
-```bash
-sudo install -m 755 chessdb-linux /usr/local/bin/chessdb
-sudo install -m 600 chessdb.env.example /etc/chessdb.env
-sudo nano /etc/chessdb.env        # fill in the settings; delete the S3 lines if you use no bucket
-sudo install -m 644 chessdb.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now chessdb
-curl http://127.0.0.1:8347/healthz   # {"ok":true}
-```
-
-**4. HTTPS.** [Install Caddy](https://caddyserver.com/docs/install#debian-ubuntu-raspbian), put your name in the `Caddyfile`, then:
-
-```bash
-sudo install -m 644 Caddyfile /etc/caddy/Caddyfile
-sudo systemctl reload caddy
-```
-
-**5. Try it.** Open your address, sign in with Lichess, make a storage and save its key. Then restart the server with `sudo systemctl restart chessdb` and open the storage again with the key.
-
-Before you invite others: check that an account that is not on the list is turned away, that `http://` goes to `https://`, and that `http://ADDRESS:8347` does not answer.
+Open the production Vercel URL and check `/healthz`, the homepage, and `/docs`. After agreeing on use with Lichess, sign in with a Lichess account. Any account can sign in by default and must accept the fair-use notice before writing. Remove `CHESSDB_ALLOW` from an existing deployment to open sign-in. Refresh to check the session, then exercise the API, a small SQL change, and an encrypted queued upload. The OAuth callback must use `https://YOUR-VERCEL-HOST/lichess/callback`. The configured browser-origin check applies to Vercel previews too.
 
 ## Running it
 
-```bash
-C="sudo chessdb admin -data /var/lib/private/chessdb"
-$C users              # everyone's use today
-$C pause              # stop all traffic to Lichess now, also while the server runs
-$C resume
-$C suspend NAME       # NAME can still read and export, but not write
-$C unsuspend NAME
-sudo journalctl -u chessdb   # the log holds no keys or tokens
+Use one active Render instance. The PostgreSQL session lock prevents a second server from opening the same index. Render's overlapping deploys can fail while the old server holds this lock. To update using a replacement service, suspend the old service first. Set the replacement's `CHESSDB_PROXY_HOST` to its Render hostname, verify `/healthz`, then point the Vercel rewrites at it and verify sign-in through Vercel. Keep the same Vercel URL, PostgreSQL database, bucket, and server secret.
+
+Render Free sleeps after 15 minutes without inbound traffic. The queue pauses while it sleeps and resumes when the service wakes. A file's final commit can wait for the storage to be opened or accessed by API key. [Render Free limits](https://render.com/docs/free)
+
+Neon Free has separate compute and storage limits. Postgres and Object Storage share the monthly public-egress allowance. An awake worker checks PostgreSQL periodically, which can consume compute hours even when it has little work. Review Neon usage and Render instance hours before inviting more users. [Neon plan limits](https://neon.com/docs/introduction/plans)
+
+With the same direct `DATABASE_URL` injected into your shell, run the built binary to administer the hosted index. Local commands continue to use SQLite when the variable is unset.
+
+```text
+chessdb admin users
+chessdb admin pause
+chessdb admin resume
+chessdb admin suspend USER
+chessdb admin unsuspend USER
 ```
-
-To invite or remove someone, change `CHESSDB_ALLOW` and restart. A restart locks all storages in the dashboard, and people open them again with their keys. Programs with an API key and big files go on without that.
-
-To update, build again, copy the file over `/usr/local/bin/chessdb`, and restart.
-
-Watch `https://YOUR-NAME.duckdns.org/healthz` with any uptime service you like.
 
 ### Backup and restore
 
-```bash
-sudo chessdb backup -data /var/lib/private/chessdb /root/chessdb-$(date +%F)
+```text
+chessdb backup NEW_DIR
+chessdb restore-index BACKUP_DIR
 ```
 
-This works while the server runs. The copy leaves out the Lichess tokens and sessions, so everyone signs in again after a restore. To restore, stop the server, put the copy in place of `/var/lib/private/chessdb`, and start it. Keep a copy on another computer, and keep it private: it holds the storage keys, each sealed with its API key.
+On PostgreSQL, `backup` writes a consistent SQLite archive at `NEW_DIR/index.db`. It omits Lichess tokens and sessions. The archive contains metadata, usage, job records, and the encrypted copies of storage keys used by API clients. Keep it private. Back up referenced staging objects separately if you need to recover queued files after they have been deleted from the bucket.
 
-Without a backup nobody loses finished data: each user signs in on the new server and enters their storage key. Files still waiting are lost, and so are the counts of today's games.
+To import an upgraded local SQLite backup or a PostgreSQL backup, stop the destination server and set `DATABASE_URL` to an empty PostgreSQL database. Set the Neon S3 variables if the backup contains queued jobs. Copy the matching encrypted objects to the same keys under `chess-db/` before restoring. The command verifies their presence and refuses to overwrite existing index data. If you only need confirmed Lichess data, finish or cancel queued local uploads before backing up. Users sign in again after restore. They can reopen existing storages with their keys, and existing API keys can be used again once Lichess is connected.
 
-Never run two servers on the same storages at once.
 
 ## How many people
 
@@ -178,12 +119,12 @@ Send it yourself, from your own address, to `contact@lichess.org`, the contact i
 >
 > I made Chess-DB, a free and open source experiment: https://github.com/SayanNnd/Chess-DB. It encodes small databases and files as legal chess games, and keeps them in private studies on the user's own Lichess account, with the study API and OAuth (study:read and study:write). It plays no games and never touches ratings, chat or other users.
 >
-> I would like to run it on one small server for a few invited people, and want to ask before I do. If it is not welcome, I will not run it.
+> I would like to run it on one small server with Lichess sign-in open to anyone, and want to ask before I do. I can limit sign-in to a few people if you prefer.
 >
 > What it would send at most:
 >
 > - Up to 1,000 games and 28 new studies per user in 24 hours, in batches of up to 63 games.
-> - No shared daily limit by default. With 60 invited accounts the maximum would be 60,000 games per day. I can set a lower shared limit if needed.
+> - No shared daily limit by default. Sixty accounts using their full quotas would import 60,000 games in 24 hours. I can set a lower shared limit if needed.
 > - Each batch needs an import and a verification read. Small writes and reads of stored data can add many requests.
 > - always one request at a time for the whole server, with a full minute of pause after a 429
 > - 5 MB of data per user in total, which is at most about 55,000 games

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -25,9 +27,11 @@ func TestHostedRefusesToStart(t *testing.T) {
 	for name, change := range map[string]func(*Config){
 		"plain http":     func(c *Config) { c.PublicURL = "http://chess.example" },
 		"a path":         func(c *Config) { c.PublicURL = "https://chess.example/app" },
+		"proxy URL":      func(c *Config) { c.ProxyHost = "https://chess-db.onrender.com" },
+		"postgres local": func(c *Config) { c.PublicURL = ""; c.DatabaseURL = "postgres://example.invalid/chessdb" },
+		"postgres disk":  func(c *Config) { c.DatabaseURL = "postgres://example.invalid/chessdb" },
 		"no secret":      func(c *Config) { c.Secret = "" },
 		"a short secret": func(c *Config) { c.Secret = "short" },
-		"no allowlist":   func(c *Config) { c.Allow = nil },
 		"half of S3":     func(c *Config) { c.S3 = S3Config{Endpoint: "https://s3.example"} },
 		"S3 over http":   func(c *Config) { c.S3 = S3Config{"http://s3.example", "", "b", "i", "s"} },
 		"no limits":      func(c *Config) { c.Limits = Limits{} },
@@ -47,6 +51,59 @@ func TestHostedRefusesToStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
+}
+
+func TestHostedOpenSignIn(t *testing.T) {
+	e := start(t, func(c *Config) {
+		hostedConfig(c)
+		c.Allow = nil
+		c.ProxyHost = "chess-db.onrender.com"
+	})
+	for _, name := range []string{"FirstPlayer", "SecondPlayer"} {
+		if status, body := e.login(name); status != 200 {
+			t.Fatalf("%s could not connect: %d %s", name, status, body)
+		}
+		e.want("GET", "/v1/me", nil, 200, `"connected":true`, `"accepted":false`, name)
+		e.want("POST", "/v1/storages", map[string]string{"name": "New"}, 403, "fair-use")
+	}
+}
+
+func TestHostedProxy(t *testing.T) {
+	e := start(t, func(c *Config) {
+		hostedConfig(c)
+		c.PublicURL = "https://chess-db.vercel.app"
+		c.ProxyHost = "chess-db.onrender.com"
+	})
+	for _, test := range []struct {
+		host, origin, site string
+		want               int
+	}{
+		{"chess-db.onrender.com", e.config.PublicURL, "same-origin", 200},
+		{"chess-db.vercel.app", e.config.PublicURL, "same-origin", 200},
+		{"chess-db.onrender.com", "https://chess-db.onrender.com", "same-origin", 403},
+		{"chess-db.onrender.com", e.config.PublicURL, "cross-site", 403},
+		{"other.onrender.com", e.config.PublicURL, "same-origin", 403},
+	} {
+		req := httptest.NewRequest("POST", "https://"+test.host+"/v1/login", nil)
+		req.Header.Set("Origin", test.origin)
+		req.Header.Set("Sec-Fetch-Site", test.site)
+		req.Header.Set("X-Forwarded-Host", "other.example")
+		res := httptest.NewRecorder()
+		NewHandler(e.store).ServeHTTP(res, req)
+		if res.Code != test.want {
+			t.Fatalf("%+v: got %d, want %d", test, res.Code, test.want)
+		}
+		if res.Code == 200 {
+			target, err := url.Parse(field[string](t, res.Body.String(), "url"))
+			if err != nil || target.Query().Get("redirect_uri") != e.config.PublicURL+callbackPath {
+				t.Fatal("OAuth callback did not use the public Vercel URL")
+			}
+			cookies := res.Result().Cookies()
+			if len(cookies) != 1 || !cookies[0].Secure || !cookies[0].HttpOnly || cookies[0].Domain != "" || cookies[0].Path != callbackPath {
+				t.Fatal("unexpected OAuth state cookie")
+			}
+		}
+	}
 }
 
 func TestHostedAccounts(t *testing.T) {
