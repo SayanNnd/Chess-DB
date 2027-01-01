@@ -4,10 +4,10 @@
   "outputDirectory": "internal/server/web",
   "rewrites": [
     { "source": "/docs", "destination": "/docs.html" },
-    { "source": "/v1/:path*", "destination": "https://render-origin.example.invalid/v1/:path*" },
-    { "source": "/api/v1/:path*", "destination": "https://render-origin.example.invalid/api/v1/:path*" },
-    { "source": "/lichess/callback", "destination": "https://render-origin.example.invalid/lichess/callback" },
-    { "source": "/healthz", "destination": "https://render-origin.example.invalid/healthz" }
+    { "source": "/v1/:path*", "destination": "https://chess-db-f7ni.onrender.com/v1/:path*" },
+    { "source": "/api/v1/:path*", "destination": "https://chess-db-f7ni.onrender.com/api/v1/:path*" },
+    { "source": "/lichess/callback", "destination": "https://chess-db-f7ni.onrender.com/lichess/callback" },
+    { "source": "/healthz", "destination": "https://chess-db-f7ni.onrender.com/healthz" }
   ],
   "headers": [
     {
