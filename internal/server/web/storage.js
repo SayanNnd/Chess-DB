@@ -2,7 +2,7 @@
 import { api, ask, badge, button, busy, callout, copyButton, download, empty, field, h, icon, json, linkButton, oops, panel, plural, prefs, save, send, size, tabs, time, toast, when } from './dom.js';
 import { replay } from './board.js';
 import { codeBlock, highlight, sqlEditor } from './code.js';
-import { app, at, fairUse, go, heading, jobCard, keyInput, keyPanel, lockStorage, openWith, page, refresh, reload, removeStorage, space, status } from './core.js';
+import { app, at, fairUse, go, heading, jobCard, keyInput, keyPanel, lockStorage, onchange, openWith, page, refresh, reload, removeStorage, space, status, storage } from './core.js';
 
 const drafts = new Map(); // SQL text by storage, in memory only
 const filePath = (id, name) => at(id) + 'files/' + name.split('/').map(encodeURIComponent).join('/');
@@ -34,7 +34,7 @@ export function locked(s) {
 
 export async function dashboard(s, signal) {
   const [info, tables, commits] = await Promise.all([json('GET', `storages/${s.id}`, undefined, signal),
-    s.open && json('GET', at(s.id) + 'tables', undefined, signal).then(r => r.tables), s.open && json('GET', at(s.id) + 'history', undefined, signal).then(r => r.commits)]);
+    s.open && json('GET', at(s.id) + 'tables', undefined, signal).then(r => r.tables), s.open && loadHistory(s, signal)]);
   const stat = (label, value, href) => h('div', {}, h('dt', {}, label), h('dd', {}, href ? h('a', { href }, value) : value));
   const { limits, usage } = app.me;
   const own = info.databaseBytes + info.fileBytes + info.historyBytes + info.waitingBytes;
@@ -413,8 +413,41 @@ export async function gamesPage(s, signal, wanted) {
 
 // ---- History ----
 
-export async function historyPage(s, signal) {
+// Keep only the last open storage's log in memory. Commits are append-only.
+let recent;
+onchange(() => {
+  if (!recent) return;
+  const s = storage(recent.id);
+  if (!app.me.connected || app.me.user !== recent.user || !s?.open || s.commits !== recent.commits.length) recent = undefined;
+});
+
+async function loadHistory(s, signal) {
+  const user = app.me.user;
   const { commits } = await json('GET', at(s.id) + 'history', undefined, signal);
+  if (!signal.aborted && user === app.me.user && storage(s.id)?.open) recent = { user, id: s.id, commits };
+  return commits;
+}
+
+export function historyPage(s, signal) {
+  const cached = recent?.id === s.id && recent.user === app.me.user ? recent.commits : null;
+  const panel = h('section', { class: 'panel' }, cached ? timeline(s, cached) : h('p', { class: 'body muted', role: 'status' }, 'Loading commits…'));
+  loadHistory(s, signal).then(commits => {
+    if (!signal.aborted && commits.length !== cached?.length) panel.replaceChildren(...timeline(s, commits));
+  }).catch(err => {
+    if (signal.aborted) return;
+    recent = undefined;
+    panel.replaceChildren(h('div', { class: 'body' }, callout(err.message, 'bad'), h('div', {}, button('Try again', { onclick: app.route }))));
+    if (err.status === 401 || err.status === 423) refresh().then(() => {
+      if (!signal.aborted && (!app.me.connected || !storage(s.id)?.open)) return app.route();
+    }).catch(oops);
+  });
+  return [
+    heading('History', { text: 'Every change, the newest first. You can look at the database after any commit, and restore it.' }),
+    panel,
+  ];
+}
+
+function timeline(s, commits) {
   const list = h('ol', { class: 'timeline' });
   let shown = commits.length;
   const more = button('Show older', { onclick: () => add() });
@@ -433,10 +466,7 @@ export async function historyPage(s, signal) {
     more.hidden = shown === 0;
   };
   add();
-  return [
-    heading('History', { text: 'Every change, the newest first. You can look at the database after any commit, and restore it.' }),
-    h('section', { class: 'panel' }, list, h('footer', { class: 'row between' }, 'Files are not part of this: a deleted or replaced file is gone.', more)),
-  ];
+  return [list, h('footer', { class: 'row between' }, 'Files are not part of this: a deleted or replaced file is gone.', more)];
 }
 
 // ---- Connect ----

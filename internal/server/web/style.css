@@ -430,7 +430,7 @@ progress { width: 100%; height: 5px; accent-color: var(--accent); }
 .moves button { border: 0; background: none; text-align: left; padding: 3px 8px; border-radius: 4px; cursor: pointer; font-weight: 500; }
 .moves button:hover { background: var(--hover); }
 .moves button[aria-current] { background: var(--accent); color: var(--on-accent); }
-.carried { min-height: 104px; display: grid; gap: 10px; align-content: start; font-size: 13px; }
+.carried { display: grid; gap: 10px; align-content: start; font-size: 13px; }
 .carried .big { font-size: 20px; color: var(--accent-text); margin-right: 6px; }
 .part { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: end; }
 .part > span:first-child { min-width: 110px; font-weight: 500; }
