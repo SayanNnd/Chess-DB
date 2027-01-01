@@ -102,6 +102,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .badge.accent { color: var(--accent-text); background: var(--accent-soft); border-color: transparent; }
 
 .panel { border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface); min-width: 0; }
+.panel.prose { gap: 0; }
 .panel > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 8px 16px; border-bottom: 1px solid var(--line); }
 .panel > header small { font-weight: 400; }
 .panel > header > div:not([class]) { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; min-width: 0; }
