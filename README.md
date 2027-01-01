@@ -39,7 +39,8 @@ This mode is for you alone: it accepts connections only from your own computer a
 ![The overview, with games sent, space, storages and activity](docs/images/overview.png)
 
 - **SQL**: any SQLite statement, with parameters, tables and schema in the dashboard, and export as a normal SQLite file. One request is one transaction.
-- **Files** up to 1 MiB, in folders.
+- **Files** up to 1 MiB, in folders. Click a supported image or video filename to preview it in your browser. The knight beside a stored file opens its encrypted data blocks.
+- **Tables** → **View moves** opens SQL history, starting at the latest SQL note mentioning the selected table when available. Notes can be truncated. Each game represents part of a database change that can span multiple tables.
 - **Games**: step through every game and see which bits each move carries.
 - **History**: look at the database as it was after any change, and restore it. Nothing is erased.
 - **Recovery**: the Lichess account and the storage key are enough to get everything back on another computer.
@@ -165,7 +166,7 @@ Not affiliated with Lichess or Chess.com.
 
 ## Chess piece credits
 
-[Colin M. L. Burnett (Cburnett)](https://commons.wikimedia.org/wiki/User:Cburnett) created the [standard chess pieces on Wikimedia Commons](https://commons.wikimedia.org/wiki/Category:SVG_chess_pieces/Standard). The original artwork and the [combined SVG sprite](internal/server/web/pieces.svg) are licensed under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). Chess-DB combines the 12 SVGs into symbols, normalizes their attributes and uses the original shapes and colors.
+[Colin M. L. Burnett](https://commons.wikimedia.org/wiki/User:Cburnett) created the [Cburnett pieces distributed by Lichess](https://github.com/lichess-org/lila/tree/master/public/piece/cburnett). Chess-DB combines the 12 SVGs into one [editable sprite](internal/server/web/pieces.svg). The artwork and sprite are licensed under [GPL v2 or later](docs/GPL-2.0.txt), as listed in [Lichess’s credits](https://github.com/lichess-org/lila/blob/master/COPYING.md).
 
 Source files for White and Black
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -19,6 +20,21 @@ const testSecret = "0123456789abcdef0123456789abcdef"
 
 func hostedConfig(c *Config) {
 	c.PublicURL, c.Secret, c.Allow = "https://chess.example", testSecret, []string{"Alice", "Bob"}
+}
+
+func TestLandingSample(t *testing.T) {
+	games, err := codec.Trace(codec.Join(codec.Encode([]byte("Hello, chess"))), nil)
+	if err != nil || len(games) != 1 {
+		t.Fatalf("sample trace: %v, %d games", err, len(games))
+	}
+	moves, err := json.Marshal(games[0].Moves)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, err := webFiles.ReadFile("web/sample.js")
+	if err != nil || !bytes.Contains(js, moves) {
+		t.Fatalf("refresh web/sample.js from the codec trace: %v", err)
+	}
 }
 
 func TestHostedRefusesToStart(t *testing.T) {

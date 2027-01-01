@@ -157,13 +157,22 @@ async function makeKey(s) {
     text: [h('p', {}, h('strong', {}, 'This is the only time you see it.'), ` It works at any time, also while ${s.name} is locked here and after the server restarts.`),
       callout('It reads and changes everything in this storage, so keep it as safe as the storage key. Never put it in a web page or a repository.', 'warn')],
   });
-  await reload();
+  await keyChanged(s, true);
+}
+
+// The mutation already succeeded. Don't hold the Connect page on another dashboard request.
+async function keyChanged(s, active) {
+  const current = storage(s.id);
+  if (!current) return reload();
+  current.apiKey = active;
+  current.oldApiKey = false;
+  await app.route();
 }
 
 async function revokeKey(s) {
   if (!await ask({ title: 'Revoke the API key?', danger: true, ok: 'Revoke key', working: 'Revoking', body: h('p', {}, 'Programs that use it stop working at once. The data stays.'), act: () => api('DELETE', at(s.id) + 'apikey') })) return;
   toast('The API key is revoked.');
-  await reload();
+  await keyChanged(s, false);
 }
 
 export const keyPanel = s => panel('API key', {

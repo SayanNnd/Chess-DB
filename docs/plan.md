@@ -27,6 +27,7 @@ One Go binary with two modes:
 | 10a | Server: the API works without opening a storage, account and settings, old values removed | done |
 | 10b | New interface: first page, console, account, settings | done |
 | 10c | API documentation at `/docs`, with tested examples | done |
+| 10d | Local demo trace, nonblocking SQL editor, separate board coordinates, media previews and move links from Tables and Files | done |
 | - | Gate before hosting: whole-repo review, simplification, speed | done |
 | 11 | NoSQL documents | later |
 

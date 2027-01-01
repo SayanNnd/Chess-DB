@@ -156,17 +156,27 @@ onSearchKey(() => { if (app.me.connected) palette(); });
 onchange(drawFrame);
 
 // Keeps counts and big files current, without disturbing what is typed.
+let polling = false;
 setInterval(async () => {
-  if (document.hidden || !app.me.connected) return;
+  if (polling || document.hidden || !app.me.connected) return;
+  polling = true;
   const before = JSON.stringify(app.me);
   await refresh().catch(() => {});
+  polling = false;
   if (JSON.stringify(app.me) !== before && !location.hash.slice(2) && !document.querySelector('dialog, .menu') && !main.contains(document.activeElement)) route();
 }, 15_000);
 
+// Keep the demo usable while a sleeping host wakes up. Avoid flashing it on fast signed-in loads.
+const preview = setTimeout(() => {
+  if (!location.hash.slice(2)) route();
+  else root.replaceChildren(h('main', { class: 'notice', role: 'status' }, 'Opening Chess-DB…'));
+}, 180);
 try {
   await refresh();
-  await route();
+  clearTimeout(preview);
+  if (app.me.connected || !app.me.hosted || main.dataset.page !== 'landing') await route();
   if (app.me.connected && !app.me.accepted) fairUse().catch(oops);
 } catch (err) {
+  clearTimeout(preview);
   root.replaceChildren(h('div', { class: 'notice' }, h('h1', {}, 'Chess-DB'), h('p', { class: 'error' }, err.message), h('div', {}, button('Try again', { icon: 'refresh-cw', onclick: () => location.reload() }))));
 }

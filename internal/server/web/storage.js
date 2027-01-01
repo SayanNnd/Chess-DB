@@ -1,5 +1,5 @@
 // The pages of one storage.
-import { api, ask, badge, button, busy, callout, copyButton, download, empty, field, h, icon, json, linkButton, oops, panel, plural, prefs, send, size, tabs, time, toast, when } from './dom.js';
+import { api, ask, badge, button, busy, callout, copyButton, download, empty, field, h, icon, json, linkButton, oops, panel, plural, prefs, save, send, size, tabs, time, toast, when } from './dom.js';
 import { replay } from './board.js';
 import { codeBlock, highlight, sqlEditor } from './code.js';
 import { app, at, fairUse, go, heading, jobCard, keyInput, keyPanel, lockStorage, openWith, page, refresh, reload, removeStorage, space, status } from './core.js';
@@ -114,8 +114,11 @@ export async function sqlPage(s, signal, commit) {
   const list = h('div', { class: 'schema' });
   const runButton = button('Run', { icon: 'play', cls: 'primary', onclick: () => run() });
 
+  let schemaVersion = 0;
   async function loadTables() {
+    const version = ++schemaVersion;
     const { tables } = await json('GET', at(s.id) + 'tables' + query, undefined, signal);
+    if (version !== schemaVersion || signal.aborted) return;
     list.replaceChildren(...tables.map(t => h('details', {},
       h('summary', {}, icon('chevron-right'), h('span', { class: 'grow' }, t.name), h('small', {}, t.rows != null ? t.rows.toLocaleString() : t.type)),
       t.columns && h('ul', {}, t.columns.map(c => h('li', {}, h('span', {}, c.name, c.key && icon('key-round')), h('small', {}, c.type || 'any')))),
@@ -153,7 +156,12 @@ export async function sqlPage(s, signal, commit) {
     }
   }
 
-  await loadTables();
+  list.append(h('p', { class: 'muted', role: 'status' }, 'Loading tables…'));
+  loadTables().catch(err => {
+    if (signal.aborted || schemaVersion !== 1) return;
+    if (err.status === 401 || err.status === 423) return reload().catch(oops);
+    list.replaceChildren(callout(err.message, 'bad'));
+  });
   return [
     h('h1', { class: 'sr-only' }, 'SQL editor'),
     travel(s, seq, 'sql'),
@@ -200,7 +208,9 @@ export async function tablesPage(s, signal, wanted) {
   const picker = h('select', { class: 'select narrow-only', 'aria-label': 'Table', onchange: () => { location.hash = page(s.id, `tables?${encodeURIComponent(picker.value)}`); } }, all.map(t => h('option', { selected: t === table }, t.name)));
   const view2 = tabs('View', [['rows', 'Rows'], ['structure', 'Structure']], 'rows', key => { if (key === 'rows') select(0).catch(oops); else structure(); });
   return [
-    heading('Tables', { actions: [linkButton('New query', page(s.id, 'sql'), { icon: 'square-terminal' })] }),
+    heading('Tables', { actions: [
+      linkButton('View moves', page(s.id, 'games?table=' + encodeURIComponent(table.name)), { icon: 'chess-knight' }),
+      linkButton('New query', page(s.id, 'sql'), { icon: 'square-terminal' })] }),
     picker,
     h('div', { class: 'workbench' },
       h('aside', { class: 'panel wide-only' }, h('header', {}, h('h2', {}, plural(all.length, 'table'))), h('nav', { class: 'picks', 'aria-label': 'Tables' }, all.map(t =>
@@ -210,6 +220,37 @@ export async function tablesPage(s, signal, wanted) {
 }
 
 // ---- Files ----
+
+const mediaExtensions = new Map([['png', 'image/png'], ['jpg', 'image/jpeg'], ['jpeg', 'image/jpeg'], ['webp', 'image/webp'],
+  ['gif', 'image/gif'], ['avif', 'image/avif'], ['bmp', 'image/bmp'], ['mp4', 'video/mp4'], ['webm', 'video/webm'],
+  ['mov', 'video/quicktime'], ['ogv', 'video/ogg']]);
+function mediaType(f) {
+  const type = f.type.split(';')[0].trim().toLowerCase();
+  if (/^(image\/(png|jpeg|gif|webp|avif|bmp)|video\/(mp4|webm|ogg|quicktime))$/.test(type)) return type;
+  if (!type || type === 'application/octet-stream') {
+    return mediaExtensions.get(f.name.split('.').at(-1).toLowerCase());
+  }
+}
+
+async function previewFile(s, f, type, signal) {
+  const blob = await (await api('GET', filePath(s.id, f.name), undefined, signal)).blob();
+  if (signal.aborted) return;
+  const url = URL.createObjectURL(blob.slice(0, blob.size, type));
+  const name = f.name.split('/').at(-1);
+  const media = type.startsWith('image/') ? h('img', { alt: name }) : h('video', { controls: true, playsinline: true });
+  media.className = 'preview';
+  const body = h('div', {}, media);
+  media.onerror = () => body.replaceChildren(callout('This browser cannot preview the file. You can still download it.', 'warn'));
+  media.src = url;
+  const close = () => body.closest('dialog')?.close();
+  signal.addEventListener('abort', close);
+  try {
+    await ask({ title: name, wide: true, body, cancel: 'Close', ok: 'Download', act: () => save(blob, name) });
+  } finally {
+    signal.removeEventListener('abort', close);
+    URL.revokeObjectURL(url);
+  }
+}
 
 export async function filesPage(s, signal, encoded = '') {
   const folder = decodeURIComponent(encoded);
@@ -237,9 +278,14 @@ export async function filesPage(s, signal, encoded = '') {
         here.map(f => {
           const short = f.name.slice(folder.length);
           const get = () => download(filePath(s.id, f.name), f.name.split('/').at(-1));
-          return h('tr', {}, h('td', {}, h('span', { class: 'file' }, icon('file'), h('span', { class: 'name' }, short), f.uploading && badge('Uploading', 'accent'))),
+          const type = mediaType(f);
+          const name = type ? h('button', { type: 'button', class: 'name', 'aria-label': 'Preview ' + f.name,
+            onclick: event => busy(event.currentTarget, () => previewFile(s, f, type, signal)) }, short) : h('span', { class: 'name' }, short);
+          return h('tr', {}, h('td', {}, h('span', { class: 'file' }, icon('file'), name, f.uploading && badge('Uploading', 'accent'))),
             h('td', { class: 'r num' }, size(f.size)), h('td', { class: 'r num wide-only' }, f.games.toLocaleString()), h('td', { class: 'muted wide-only' }, time(f.time)),
-            h('td', { class: 'r' }, h('div', { class: 'row end nowrap' }, button('', { icon: 'download', cls: 'ghost', label: `Download ${f.name}`, onclick: get }),
+            h('td', { class: 'r' }, h('div', { class: 'row end nowrap' },
+              !f.uploading && linkButton('', page(s.id, 'games?file=' + encodeURIComponent(f.name)), { icon: 'chess-knight', cls: 'ghost icon-only', title: 'View moves', 'aria-label': 'View moves for ' + f.name }),
+              button('', { icon: 'download', cls: 'ghost', label: `Download ${f.name}`, onclick: get }),
               !f.uploading && button('', { icon: 'trash-2', cls: 'ghost', label: `Delete ${f.name}`, onclick: () => removeFile(s, f) }))));
         })))),
   h('div', { class: 'veil', 'aria-hidden': 'true' }, icon('upload'), `Store in ${folder || 'all files'}`));
@@ -316,7 +362,20 @@ async function upload(s, folder, files) {
 const blockName = b => b.what === 'f' && b.kind === 'log' ? 'File entry' : KINDS[b.what]?.[0] ?? 'Data';
 
 export async function gamesPage(s, signal, wanted) {
-  const { blocks } = await json('GET', at(s.id) + 'blocks', undefined, signal);
+  let { blocks } = await json('GET', at(s.id) + 'blocks', undefined, signal);
+  const params = new URLSearchParams(wanted);
+  const file = params.get('file'), table = params.get('table');
+  let description;
+  if (file) {
+    blocks = blocks.filter(b => b.kind === 'file' && b.what === 'f' && b.commit && b.about === file);
+    description = `Encrypted data blocks for ${file}`;
+  } else if (table) {
+    blocks = blocks.filter(b => b.what === 's');
+    const match = blocks.find(b => b.about.toLowerCase().includes(table.toLowerCase()));
+    if (match) wanted = String(match.commit);
+    description = `SQL changes for the whole database. ${match ? 'Opened the latest SQL note mentioning ' + table + '.' : 'No SQL note mentions ' + table + '.'} A commit can change several tables.`;
+  }
+  if (!blocks.length) return [heading('Games'), empty('chess-knight', 'No matching games', 'There are no stored blocks to replay here.', linkButton('All games', page(s.id, 'games')))];
   const viewer = h('section', { class: 'panel viewer' });
   const links = new Map();
   async function pick(b) {
@@ -346,7 +405,8 @@ export async function gamesPage(s, signal, wanted) {
   if (first) pick(first);
   const total = blocks.reduce((n, b) => n + b.games, 0);
   return [
-    heading('Games', { text: `Everything in this storage is ${plural(total, 'chess game')} on Lichess. Step through one and see which bits each move carries.` }),
+    heading('Games', { text: description || `Everything in this storage is ${plural(total, 'chess game')} on Lichess. Step through one and see which bits each move carries.`,
+      actions: description && [linkButton('All games', page(s.id, 'games'))] }),
     h('div', { class: 'workbench games' }, h('aside', { class: 'panel' }, h('header', {}, h('h2', {}, plural(blocks.length, 'block')), h('small', {}, 'games')), list), viewer),
   ];
 }

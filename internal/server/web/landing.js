@@ -4,6 +4,7 @@ import { createBoard, prepare } from './board.js';
 import { codeBlock } from './code.js';
 import { app } from './core.js';
 import { keeps } from './account.js';
+import { sample } from './sample.js';
 
 const HEADER = 128; // bits before the content: format, length, checksum
 
@@ -24,7 +25,8 @@ function demo() {
     request = new AbortController();
     let games;
     try {
-      ({ games } = await json('POST', 'try', new Blob([text]), request.signal));
+      games = text === input.defaultValue ? [{ bitOffset: 0, moves: sample }]
+        : (await json('POST', 'try', new Blob([text]), request.signal)).games;
     } catch (err) {
       if (err.name !== 'AbortError') caption.textContent = err.message;
       return;
@@ -99,8 +101,17 @@ INSERT INTO openings (name, eco) VALUES ('Ruy Lopez', 'C60');
 SELECT name FROM openings WHERE eco LIKE 'C%';`;
 
 export function landing() {
-  const { me } = app;
-  const connect = () => button(me.hosted ? 'Sign in with Lichess' : 'Connect Lichess', { cls: 'primary big', onclick: async () => { location.assign((await json('POST', 'login')).url); } });
+  const connect = () => button(app.me.hosted === false ? 'Connect Lichess' : 'Sign in with Lichess', {
+    cls: 'primary big', onclick: async event => {
+      const node = event.currentTarget, label = node.textContent;
+      node.textContent = 'Opening Lichess…';
+      try {
+        location.assign((await json('POST', 'login')).url);
+      } finally {
+        node.textContent = label;
+      }
+    },
+  });
   const curl = `curl ${location.origin}/api/v1/sql \\
   -H "Authorization: Bearer $CHESSDB_API_KEY" \\
   -H "Content-Type: application/json" \\
@@ -146,7 +157,7 @@ curl ${location.origin}/api/v1/files/notes/hello.txt \\
       h('dl', { class: 'numbers' }, [['5 MiB', 'for an account'], ['1 MiB', 'for one file'], ['1,000', 'games a day'], ['5', 'storages']].map(([n, text]) => h('div', {}, h('dt', {}, text), h('dd', {}, n))))),
 
     h('section', { class: 'block pair top' },
-      h('div', {}, h('h2', {}, 'What this server keeps'), h('p', {}, 'Your data lives on Lichess, encrypted. The server needs a little to find it again.')), keeps(me)),
+      h('div', {}, h('h2', {}, 'What this server keeps'), h('p', {}, 'Your data lives on Lichess, encrypted. The server needs a little to find it again.')), keeps({ hosted: app.me.hosted !== false })),
 
     h('section', { class: 'block last' }, h('h2', {}, 'Store your first table'), h('p', { class: 'muted' }, 'You need a Lichess account and a safe place for the key.'), connect()),
   ];

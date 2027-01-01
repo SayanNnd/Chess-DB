@@ -186,7 +186,7 @@ func (h handler) guard(next http.Handler) http.Handler {
 				return
 			}
 		} else {
-			w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("ETag", h.pages)
 		}
