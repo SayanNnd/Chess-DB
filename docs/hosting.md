@@ -117,7 +117,7 @@ Send it yourself, from your own address, to `contact@lichess.org`, the contact i
 >
 > Hello,
 >
-> I made Chess-DB, a free and open source experiment: https://github.com/SayanNnd/Chess-DB. It encodes small databases and files as legal chess games, and keeps them in private studies on the user's own Lichess account, with the study API and OAuth (study:read and study:write). It plays no games and never touches ratings, chat or other users.
+> I made Chess-DB, a free, source-available experiment at https://github.com/SayanNnd/Chess-DB. It encodes small databases and files as legal chess games, and keeps them in private studies on the user's own Lichess account, with the study API and OAuth (study:read and study:write). It plays no games and never touches ratings, chat or other users.
 >
 > I would like to run it on one small server with Lichess sign-in open to anyone, and want to ask before I do. I can limit sign-in to a few people if you prefer.
 >

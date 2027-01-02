@@ -1,0 +1,44 @@
+Chess-DB Source License 1.0
+
+Copyright (c) Chess-DB contributors
+
+This license covers the original Chess-DB code, documentation and other
+project materials (the "Work"). Third-party materials, including the chess
+piece artwork and fonts, remain under their own licenses.
+
+The copyright holders grant everyone permission, free of charge, to use,
+copy, modify, publish, distribute, sublicense and sell the Work, including
+as part of other projects, subject to the following conditions.
+
+1. No AI training
+
+You may not use any part of the Work, including modified copies, to train
+or fine-tune an artificial intelligence or machine learning model. You may
+not include it in a training dataset or provide it to others for training,
+whether directly or through synthetic training data derived from the Work.
+
+2. Responsible use of Lichess
+
+You may not use the Work or a modified version to overload, disrupt, damage
+or otherwise abuse Lichess services. Follow the Lichess Terms of Service
+and API rules when accessing Lichess. Do not bypass rate limits, quotas or
+access controls, including by spreading requests across multiple accounts
+or servers to evade those limits.
+
+3. Redistribution
+
+Include this license and the copyright notice in all copies or substantial
+portions of the Work you distribute, including modified versions and binary
+distributions. These conditions continue to apply to the Work in any larger
+project. You may license your own independent contributions separately.
+
+Nothing in this license limits rights you have under applicable law
+independently of this license.
+
+Disclaimer
+
+To the fullest extent permitted by law, the Work is provided "as is",
+without warranty of any kind, express or implied, including warranties of
+merchantability, fitness for a particular purpose and noninfringement.
+The authors and copyright holders are not liable for any claims, damages
+or other liability arising from the Work or its use.

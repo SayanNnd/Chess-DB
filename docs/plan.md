@@ -31,6 +31,7 @@ One Go binary with two modes:
 | 10e | Match Account panel spacing and wait for session status before showing the first page | done |
 | 10f | Remove blank space above PGN and reuse dashboard commits while History refreshes | done |
 | - | Gate before hosting: whole-repo review, simplification, speed | done |
+| - | Allow reuse while prohibiting AI training and abuse of Lichess | done |
 | 11 | NoSQL documents | later |
 
 ## Architecture

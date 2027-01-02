@@ -171,6 +171,14 @@ Its [public API](https://www.chess.com/news/view/published-data-api) is read-onl
 
 Not affiliated with Lichess or Chess.com.
 
+## License
+
+The [Chess-DB Source License](LICENSE) allows use, modification and redistribution, including commercial use and reuse in compatible open-source projects. Keep the license and copyright notice with distributed copies. The restrictions below make Chess-DB source-available.
+
+Do not use Chess-DB code or documentation to train or fine-tune AI models or build training datasets. Do not overload or disrupt Lichess or evade its limits. Follow the [Lichess terms](https://lichess.org/terms-of-service) and [API rules](https://lichess.org/api), including one request at a time and a pause of at least one minute after HTTP 429.
+
+The [chess pieces](#chess-piece-credits), [Figtree](internal/server/web/fonts/figtree-LICENSE.txt) and [IBM Plex Mono](internal/server/web/fonts/plex-mono-LICENSE.txt) retain their own licenses.
+
 ## Chess piece credits
 
 [Colin M. L. Burnett](https://commons.wikimedia.org/wiki/User:Cburnett) created the [Cburnett pieces distributed by Lichess](https://github.com/lichess-org/lila/tree/master/public/piece/cburnett). Chess-DB combines the 12 SVGs into one [editable sprite](internal/server/web/pieces.svg). The artwork and sprite are licensed under [GPL v2 or later](docs/GPL-2.0.txt), as listed in [Lichess’s credits](https://github.com/lichess-org/lila/blob/master/COPYING.md).
