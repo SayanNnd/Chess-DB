@@ -71,11 +71,20 @@ The full documentation is at `/docs` on every running server, such as <http://12
 
 **An API key gives full access to the data of its storage.** Keep it as safe as the storage key, and out of browser code, URLs and repositories.
 
-| Request | Time |
-| --- | --- |
-| `SELECT`, storage in memory | 0.6 ms on the server, measured |
-| First request after a quiet time or a restart | about 1 to 3 seconds, estimated: it reads the storage from Lichess with 6 requests. Everything else took 47 ms. |
-| A write | as long as Lichess takes to accept the games and give them back |
+### Hosted API Bench results
+
+Initial production runs through API Bench to `https://chess-storage.vercel.app`. These are observations from one client and one session. They include network and hosting time, so they are not comparable with the local server measurements below in [docs/plan.md](docs/plan.md).
+
+| Test | Requests and load | Average | p95 | Throughput | Result |
+| --- | --- | ---: | ---: | ---: | --- |
+| SQL read | POST `/api/v1/sql`, fixed concurrency 1, 30 requests | 156.44 ms | 310.08 ms | 6.39 req/s | 30/30 HTTP 200 |
+| SQL write | POST `/api/v1/sql`, fixed concurrency 1, 30 requests | 2,207.18 ms | 2,791.28 ms | 0.45 req/s | 29 HTTP 200, 1 timeout |
+| SQL ramp-up | POST `/api/v1/sql`, up to 10 in flight, 40 requests | 190.44 ms | 334.93 ms | 13.30 req/s | 40/40 HTTP 200 |
+| SWARM authentication check | GET `/api/v1/tables`, 6 virtual users, 1,000 ms pause, 10 requests | 302.54 ms | 493.91 ms | 6.07 req/s | 10/10 HTTP 401 |
+
+The write run completed 29 successful requests and timed out on one. Its SQL body was not captured with the result, so this row records the observed endpoint and status only. The SWARM latency and throughput count completed unauthorized requests and do not measure successful API performance.
+
+For a real SWARM run, use the GET endpoint `https://chess-storage.vercel.app/api/v1/tables`, choose **SWARM**, set **10 requests**, **6 users** and **1,000 ms pause**, then authenticate. API Bench 1.1 reads the token from the Windows clipboard when **Paste token** is selected. Copy the Chess-DB API key (`cdbapi_...`) first, paste it without a `Bearer ` prefix, and check that the button changes to **Remove token**. Editing the URL clears the pasted token. Run one fixed-concurrency GET first and confirm HTTP 200, then run SWARM. All virtual users share that one API key and count against its account's request limit.
 
 Examples to run: `go run ./examples/go` and `node examples/js/main.mjs`, with `CHESSDB_API_KEY` set.
 
