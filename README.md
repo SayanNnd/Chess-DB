@@ -75,15 +75,14 @@ The full documentation is at `/docs` on every running server, such as <http://12
 
 Initial production runs through API Bench to `https://chess-storage.vercel.app`. These are observations from one client and one session. They include network and hosting time, so they are not comparable with the local server measurements below in [docs/plan.md](docs/plan.md).
 
-| Test | Requests and load | Average | p95 | Throughput | Result |
-| --- | --- | ---: | ---: | ---: | --- |
-| SQL read | POST `/api/v1/sql`, fixed concurrency 1, 30 requests | 156.44 ms | 310.08 ms | 6.39 req/s | 30/30 HTTP 200 |
-| SQL ramp-up | POST `/api/v1/sql`, up to 10 in flight, 40 requests | 190.44 ms | 334.93 ms | 13.30 req/s | 40/40 HTTP 200 |
-| SWARM | GET `/api/v1/tables`, 6 virtual users, 1,000 ms pause, 10 requests | 469.63 ms | 766.15 ms | 5.12 req/s | 10/10 HTTP 200 |
+| Test | Requests and load | Duration | Average | p95 | Throughput | Result |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| SQL read | POST `/api/v1/sql`, fixed concurrency 1, 30 requests | 4.69 s | 156.44 ms | 310.08 ms | 6.39 req/s | 30/30 HTTP 200 |
+| SQL write | POST `/api/v1/sql`, fixed concurrency 1, 30 requests | 66.21 s | 2,207.18 ms | 2,791.28 ms | 0.45 req/s | 29 HTTP 200, 1 timeout |
+| SQL ramp-up | POST `/api/v1/sql`, up to 10 in flight, 40 requests | 3.00 s | 190.44 ms | 334.93 ms | 13.30 req/s | 40/40 HTTP 200 |
+| SWARM | GET `/api/v1/tables`, 6 virtual users, 1,000 ms pause, 10 requests | 1.95 s | 469.63 ms | 766.15 ms | 5.12 req/s | 10/10 HTTP 200 |
 
-The SQL read, ramp-up and SWARM runs all returned HTTP 200 for every request. Ramp-up allowed up to 10 requests in flight. SWARM used 6 virtual users with a 1,000 ms pause. The screenshot crop doesn't show its URL, so the endpoint shown here follows the setup from the preceding SWARM attempt.
-
-For a real SWARM run, use the GET endpoint `https://chess-storage.vercel.app/api/v1/tables`, choose **SWARM**, set **10 requests**, **6 users** and **1,000 ms pause**, then authenticate. API Bench 1.1 reads the token from the Windows clipboard when **Paste token** is selected. Copy the Chess-DB API key (`cdbapi_...`) first, paste it without a `Bearer ` prefix, and check that the button changes to **Remove token**. Editing the URL clears the pasted token. Run one fixed-concurrency GET first and confirm HTTP 200, then run SWARM. All virtual users share that one API key and count against its account's request limit.
+All read, ramp-up and SWARM requests returned HTTP 200. The write run completed 29 of 30 requests and had one timeout. Its SQL body isn't visible in the screenshot. The write average is about 14 times the read average, with one timeout among the 30 attempts. Ramp-up allowed up to 10 requests in flight and reached about 2.1 times the single-flight read throughput. SWARM spread 10 GET requests across 6 virtual users and had a 766.15 ms p95. The screenshot crop doesn't show the SWARM URL, so the endpoint shown here follows the setup from the preceding SWARM attempt. These are observations from different request mixes, not a controlled comparison of identical workloads.
 
 Examples to run: `go run ./examples/go` and `node examples/js/main.mjs`, with `CHESSDB_API_KEY` set.
 
